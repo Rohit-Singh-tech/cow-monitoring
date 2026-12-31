@@ -128,7 +128,7 @@ def train_activity_model(X, y, groups):
             min_samples_leaf=4,
             class_weight="balanced_subsample",
             random_state=42,
-            n_jobs=-1,
+            n_jobs=1,
         )
         clf.fit(X[tr], ye[tr])
         oof_probs[va] = clf.predict_proba(X[va])
@@ -154,7 +154,7 @@ def train_activity_model(X, y, groups):
         min_samples_leaf=4,
         class_weight="balanced_subsample",
         random_state=42,
-        n_jobs=-1,
+        n_jobs=1,
     )
     final_clf.fit(X, ye)
 

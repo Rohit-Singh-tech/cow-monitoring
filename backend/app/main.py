@@ -33,6 +33,12 @@ async def lifespan(app: FastAPI):
     logger.info("Initializing Cow Logger FastAPI backend...")
     try:
         Base.metadata.create_all(bind=engine)
+        # Ensure additive columns exist on pre-existing tables
+        try:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE daily_cow_summaries ADD COLUMN IF NOT EXISTS is_finalized BOOLEAN DEFAULT FALSE"))
+        except Exception as col_err:
+            logger.warning(f"Schema migration check warning: {col_err}")
         logger.info("Database tables verified.")
         from app.database import SessionLocal
         from app.models.ui_parameter import ActivityConfig

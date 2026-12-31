@@ -264,7 +264,12 @@ class MLModelManager:
             ]:
                 fp = os.path.join(model_path, fname)
                 if os.path.exists(fp):
-                    self.models_dict[key] = joblib.load(fp)
+                    obj = joblib.load(fp)
+                    # Force single-threaded inference to avoid joblib thread-spawning overhead
+                    # and CPU starvation on low-vCPU cloud instances (e.g. Render 0.1 vCPU)
+                    if hasattr(obj, "n_jobs"):
+                        obj.n_jobs = 1
+                    self.models_dict[key] = obj
 
             anom_th_path = os.path.join(model_path, "anomaly_threshold.pkl")
             if os.path.exists(anom_th_path):

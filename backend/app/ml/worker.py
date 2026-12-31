@@ -239,44 +239,49 @@ def backfill_historical_summaries(db):
     logger.info("Historical backfill complete.")
 
 
+def _run_worker_cycle(manager, cycle_count: int, startup_done: bool):
+    """Runs one synchronous ML worker cycle inside a background thread (never blocks asyncio event loop)."""
+    processed = 0
+    db = SessionLocal()
+    try:
+        # Process smaller friendly batches so Render 0.1 vCPU stays responsive for HTTP/login requests
+        processed = process_pending_inferences(db, manager, batch_size=25, prioritize_recent=True)
+
+        if not startup_done or cycle_count < 20:
+            old_processed = process_pending_inferences(db, manager, batch_size=15, prioritize_recent=False)
+            processed += old_processed
+            if old_processed == 0 and processed == 0:
+                startup_done = True
+
+        cycle_count += 1
+        if processed > 0 or cycle_count % 6 == 0:
+            update_daily_summaries(db)
+
+        if cycle_count == 2:
+            backfill_historical_summaries(db)
+    finally:
+        db.close()
+    return processed, cycle_count, startup_done
+
+
 async def run_inference_loop():
-    """Background worker that continuously processes new sensor data and updates summaries."""
+    """Background worker that processes new sensor data without blocking FastAPI HTTP requests."""
     logger.info("Starting background ML inference worker loop...")
     manager = get_ml_manager()
     cycle_count = 0
     startup_done = False
-    
+
+    # Brief startup delay so health checks & initial logins respond instantly
+    await asyncio.sleep(3)
+
     while True:
+        processed = 0
         try:
-            db = SessionLocal()
-            try:
-                # Process pending ML inferences — newest first for fresh dashboard data
-                processed = process_pending_inferences(db, manager, batch_size=100, prioritize_recent=True)
-                
-                # On startup, also process oldest unprocessed in a second pass
-                # This ensures historical data gets filled in too
-                if not startup_done or cycle_count < 20:
-                    old_processed = process_pending_inferences(db, manager, batch_size=50, prioritize_recent=False)
-                    processed += old_processed
-                    if old_processed == 0 and processed == 0:
-                        startup_done = True
-                
-                # Update daily summaries:
-                # - Every cycle if we processed something
-                # - Every 6th cycle (~30s) regardless to catch new data
-                cycle_count += 1
-                if processed > 0 or cycle_count % 6 == 0:
-                    update_daily_summaries(db)  # Today
-                    
-                # Backfill historical summaries once on startup
-                if cycle_count == 2:
-                    backfill_historical_summaries(db)
-                    
-            finally:
-                db.close()
-                
+            processed, cycle_count, startup_done = await asyncio.to_thread(
+                _run_worker_cycle, manager, cycle_count, startup_done
+            )
         except Exception as e:
             logger.error(f"Error in background ML inference worker: {e}")
-            
-        # Sleep for 5 seconds before checking again
-        await asyncio.sleep(5)
+
+        # Yield generously when actively backfilling so HTTP/login stays sub-second
+        await asyncio.sleep(8 if processed > 0 else 10)
