@@ -332,12 +332,12 @@ export default function HerdOverview({ cows, onSelectCow, onRefreshCows }) {
           filteredCows.map(cow => {
             let actKey = cow.currentActivity;
             if (!actKey && !cow.isStale && ((cow.monitoredHoursToday || 0) > 0)) {
-              if ((cow.movingHoursToday || 0) > (cow.ruminationHoursToday || 0) && (cow.movingHoursToday || 0) > (cow.feedingHoursToday || 0)) actKey = 'MOV';
+              if ((cow.feedingHoursToday || 0) > (cow.ruminationHoursToday || 0) && (cow.feedingHoursToday || 0) > (cow.lyingHoursToday || 0)) actKey = 'FEP';
               else if ((cow.feedingHoursToday || 0) > (cow.ruminationHoursToday || 0)) actKey = 'FEP';
               else if ((cow.ruminationHoursToday || 0) > 0) actKey = 'RUS';
               else actKey = 'RES';
             }
-            const act = activities[actKey] || (actKey ? { name: cow.activityName || actKey, color: '#F59E0B', icon: 'fa-person-walking' } : (activities['OTH'] || { name: 'Standing Rest', color: '#64748B', icon: 'fa-pause' }));
+            const act = activities[actKey] || { code: actKey || '--', name: cow.activityName || 'No Recent Data', color: '#64748B', icon: 'fa-pause' };
             const isCritical = cow.health_risk_decision === 'HIGH_RISK' || cow.health_risk_decision === 'ESTRUS_ALERT';
             const isAws = isAwsDevice(cow);
 
@@ -454,7 +454,7 @@ export default function HerdOverview({ cows, onSelectCow, onRefreshCows }) {
                     </div>
                     <div>
                       <div style={{ fontSize: '0.65rem', color: 'var(--text-muted)', fontWeight: 700, textTransform: 'uppercase', fontFamily: 'var(--font-mono)' }}>Estrus Prob</div>
-                      <div style={{ fontSize: '1rem', fontWeight: 800, color: (cow.estrusProbability || 0) > 50 ? 'var(--accent-rose)' : 'var(--accent-emerald)', marginTop: '0.1rem', fontFamily: 'var(--font-display)' }}>
+                      <div style={{ fontSize: '1rem', fontWeight: 800, color: (cow.estrusProbability || 0) >= 70 ? 'var(--accent-rose)' : ((cow.estrusProbability || 0) >= 45 ? 'var(--accent-amber)' : 'var(--accent-emerald)'), marginTop: '0.1rem', fontFamily: 'var(--font-display)' }}>
                         {cow.estrusProbability || 0}%
                       </div>
                     </div>

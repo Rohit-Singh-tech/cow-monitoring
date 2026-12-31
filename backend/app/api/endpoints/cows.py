@@ -80,19 +80,12 @@ def resolve_aws_device_id(cow_id: str) -> Optional[str]:
     return None
 
 
+# Validated high-precision activity classes (ML v3.0.0)
 ACTIVITY_MAP = {
-    "RES": {"code": "RES", "name": "Resting in standing position", "color": "#64748b", "icon": "fa-shoe-prints"},
-    "RUS": {"code": "RUS", "name": "Ruminating in standing position", "color": "#06b6d4", "icon": "fa-arrows-spin"},
-    "MOV": {"code": "MOV", "name": "Moving / Active", "color": "#f59e0b", "icon": "fa-person-walking"},
-    "FEP": {"code": "FEP", "name": "Feeding in Pot", "color": "#10b981", "icon": "fa-bowl-food"},
-    "FED": {"code": "FEP", "name": "Feeding", "color": "#10b981", "icon": "fa-bowl-food"},
-    "DRN": {"code": "DRN", "name": "Drinking Water", "color": "#3b82f6", "icon": "fa-glass-water"},
-    "LCK": {"code": "LCK", "name": "Licking", "color": "#ec4899", "icon": "fa-hand-sparkles"},
-    "REL": {"code": "REL", "name": "Resting in lying position", "color": "#8b5cf6", "icon": "fa-bed"},
-    "URI": {"code": "URI", "name": "Urinating", "color": "#eab308", "icon": "fa-droplet"},
-    "DEF": {"code": "DEF", "name": "Defecating", "color": "#a16207", "icon": "fa-circle-dot"},
-    "ATT": {"code": "ATT", "name": "Attacking / Aggressive", "color": "#ef4444", "icon": "fa-triangle-exclamation"},
-    "GRZ": {"code": "FEP", "name": "Grazing Field", "color": "#10b981", "icon": "fa-bowl-food"}
+    "RUS": {"code": "RUS", "name": "Ruminating", "color": "#06b6d4", "icon": "fa-arrows-spin", "category": "Digestion"},
+    "FEP": {"code": "FEP", "name": "Feeding", "color": "#10b981", "icon": "fa-bowl-food", "category": "Nutrition"},
+    "REL": {"code": "REL", "name": "Lying Rest", "color": "#8b5cf6", "icon": "fa-bed", "category": "Rest"},
+    "RES": {"code": "RES", "name": "Standing Rest", "color": "#64748b", "icon": "fa-pause", "category": "Rest"},
 }
 
 # 24-hour staleness threshold
@@ -182,25 +175,33 @@ def _build_health_status_from_inference(inference, summary=None):
         }
     
     act_code = inference.activity_code
+    if act_code not in ACTIVITY_MAP:
+        act_code = "FEP" if act_code in ("FED", "FES", "GRZ") else ("REL" if act_code == "REL" else "RES")
+
     health_risk = inference.health_risk_decision or "HEALTHY"
-    is_heat = inference.is_heat or False
+    is_heat = bool(inference.is_heat or False)
     heat_prob_pct = int((inference.heat_probability or 0) * 100)
-    
-    # Heat detected in today's summary also flags risk
-    heat_from_summary = (summary.heat_count > 0) if summary else False
-    
-    # Consistent health decision: if ML says HIGH_RISK or heat detected anywhere
-    if health_risk == "HIGH_RISK" or is_heat or heat_from_summary:
+
+    # Sustained session check (>=25% elevated packets, min 10 packets) instead of summary.heat_count > 0
+    heat_from_summary = False
+    if summary and (summary.total_packets or 0) >= 10:
+        if (summary.heat_count or 0) / float(summary.total_packets) >= 0.25:
+            heat_from_summary = True
+
+    final_is_heat = bool(is_heat or heat_from_summary)
+    if final_is_heat:
         final_health = "HIGH_RISK"
-    elif health_risk == "MONITOR":
+    elif health_risk == "HIGH_RISK" and heat_prob_pct >= 70:
+        final_health = "HIGH_RISK"
+    elif health_risk in ("MONITOR", "HIGH_RISK"):
         final_health = "MONITOR"
     else:
         final_health = "HEALTHY"
-    
+
     return {
         "act_code": act_code,
         "health_risk": final_health,
-        "is_heat": is_heat or heat_from_summary,
+        "is_heat": final_is_heat,
         "heat_prob_pct": heat_prob_pct,
     }
 
@@ -479,52 +480,54 @@ def get_cow_live_dashboard(cow_id: str, target_date: Optional[str] = None, db: S
     stale = _is_device_stale(ts)
 
 
-    # Get accelerometer points for the latest header
+    # Get accelerometer points for the latest header and decode to physical m/s^2
     x_buf, y_buf, z_buf = [], [], []
     if header:
+        from app.ml.feature_extractor import normalize_accel_to_ms2
         pt_rows = db.query(DataloggerPoint.x, DataloggerPoint.y, DataloggerPoint.z).filter(
             DataloggerPoint.header_id == header.id
         ).order_by(DataloggerPoint.point_index.asc()).all()
-        
-        x_buf = [r[0] for r in pt_rows if r[0] is not None]
-        y_buf = [r[1] for r in pt_rows if r[1] is not None]
-        z_buf = [r[2] for r in pt_rows if r[2] is not None]
 
-    # Build ML result
+        x_raw = [r[0] for r in pt_rows if r[0] is not None]
+        y_raw = [r[1] for r in pt_rows if r[1] is not None]
+        z_raw = [r[2] for r in pt_rows if r[2] is not None]
+        if x_raw:
+            xm, ym, zm, _ = normalize_accel_to_ms2(x_raw, y_raw, z_raw)
+            x_buf = [round(float(v), 3) for v in xm]
+            y_buf = [round(float(v), 3) for v in ym]
+            z_buf = [round(float(v), 3) for v in zm]
+
+    # Build ML result using live v3 model whenever points exist
     ml_res = None
-    
-    if inference:
-        act_code = inference.activity_code
-        act_info = ACTIVITY_MAP.get(act_code, ACTIVITY_MAP.get("RES"))
-        
-        heat_alert = "HIGH" if (inference.heat_probability or 0) > 0.7 else (
-            "MODERATE" if (inference.heat_probability or 0) > 0.4 else "NORMAL")
-        
+    if len(x_buf) >= 8:
+        manager = get_ml_manager()
+        ml_res = manager.predict(x_buf, y_buf, z_buf)
+    elif inference:
+        act_code = inference.activity_code if inference.activity_code in ACTIVITY_MAP else "RES"
+        act_info = ACTIVITY_MAP.get(act_code, ACTIVITY_MAP["RES"])
+        heat_alert = "HIGH" if (inference.heat_probability or 0) >= 0.70 else (
+            "MODERATE" if (inference.heat_probability or 0) >= 0.45 else "NORMAL")
         ml_res = {
             "ml_engine_status": "ACTIVE",
             "activity": {
                 "code": act_code,
                 "description": act_info["name"],
-                "confidence": (inference.confidence or 85) / 100.0,
+                "category": act_info["category"],
+                "confidence": (inference.confidence or 75) / 100.0,
                 "is_ruminating": act_code == "RUS",
-                "is_grazing": act_code in ["GRZ", "FED", "FEP", "FES"],
+                "is_grazing": act_code == "FEP",
                 "is_resting": act_code in ["RES", "REL"]
             },
             "heat_detection": {
-                "in_heat": inference.is_heat or False,
+                "in_heat": bool(inference.is_heat or False),
                 "heat_probability": inference.heat_probability or 0.0,
                 "alert_level": heat_alert
             },
             "anomaly_detection": {"is_anomaly": False, "score": getattr(inference, "anomaly_score", 0.0)},
-            "deviation_metrics": {"score": 0.0, "is_deviating": False, "threshold": getattr(inference, "anomaly_threshold", 0.0)},
+            "deviation_metrics": {"score": 0.0, "is_deviating": False, "threshold": 2.31},
             "health_risk_decision": inference.health_risk_decision or "HEALTHY",
-            "features_extracted_count": 67
+            "features_extracted_count": 52
         }
-    elif len(x_buf) > 0:
-        # Fallback: run ML live only if no cached inference exists but we have data
-        logger.info(f"No cached inference for device {dev_id}, running live ML")
-        manager = get_ml_manager()
-        ml_res = manager.predict(x_buf, y_buf, z_buf)
 
     # Build consistent health status — SAME logic as herd overview
     health = _build_health_status_from_inference(inference, summary)
@@ -790,9 +793,7 @@ def get_cow_7day_activity(cow_id: str, db: Session = Depends(get_db)):
         "RUS": sum(rum_list) / tot_days,
         "REL": sum(lying_list) / tot_days,
         "FEP": sum(feed_list) / tot_days,
-        "MOV": sum(act_list) / tot_days,
         "RES": 0.0,
-        "DRN": 0.0
     }
 
     res_7day = {

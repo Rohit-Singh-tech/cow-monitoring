@@ -40,18 +40,10 @@ async def lifespan(app: FastAPI):
         try:
             if db.query(ActivityConfig).count() == 0:
                 default_activities = [
-                    ActivityConfig(code="RES", name="Standing Rest", color="#64748b", icon="fa-pause", category="Normal"),
-                    ActivityConfig(code="RUS", name="Ruminating", color="#06b6d4", icon="fa-arrows-spin", category="Normal"),
-                    ActivityConfig(code="MOV", name="Walking", color="#f59e0b", icon="fa-person-walking", category="Active"),
-                    ActivityConfig(code="FEP", name="Feeding", color="#10b981", icon="fa-bowl-food", category="Normal"),
-                    ActivityConfig(code="FED", name="Feeding", color="#10b981", icon="fa-bowl-food", category="Normal"),
-                    ActivityConfig(code="DRN", name="Drinking", color="#3b82f6", icon="fa-glass-water", category="Normal"),
-                    ActivityConfig(code="LCK", name="Licking", color="#ec4899", icon="fa-hand-sparkles", category="Normal"),
-                    ActivityConfig(code="REL", name="Lying Rest", color="#8b5cf6", icon="fa-bed", category="Normal"),
-                    ActivityConfig(code="URI", name="Urinating", color="#eab308", icon="fa-droplet", category="Normal"),
-                    ActivityConfig(code="DEF", name="Defecating", color="#a16207", icon="fa-circle-dot", category="Normal"),
-                    ActivityConfig(code="ATT", name="Aggressive", color="#ef4444", icon="fa-triangle-exclamation", category="Active"),
-                    ActivityConfig(code="GRZ", name="Grazing", color="#10b981", icon="fa-wheat-awn", category="Normal")
+                    ActivityConfig(code="RUS", name="Ruminating", color="#06b6d4", icon="fa-arrows-spin", category="Digestion"),
+                    ActivityConfig(code="FEP", name="Feeding", color="#10b981", icon="fa-bowl-food", category="Nutrition"),
+                    ActivityConfig(code="REL", name="Lying Rest", color="#8b5cf6", icon="fa-bed", category="Rest"),
+                    ActivityConfig(code="RES", name="Standing Rest", color="#64748b", icon="fa-pause", category="Rest"),
                 ]
                 db.add_all(default_activities)
                 db.commit()
@@ -301,8 +293,16 @@ def api_get_cow_activity_log(cow_id: str, page: int = 1, limit: int = 20, db: Se
 
     for h in headers:
         inf = inf_by_header.get(h.id)
-        act_code = inf.activity_code if inf else "RES"
-        conf = inf.confidence if (inf and inf.confidence) else 85
+        raw_code = inf.activity_code if inf else "RES"
+        if raw_code == "ETC":
+            continue
+        if raw_code in ("FED", "GRZ", "FES"):
+            act_code = "FEP"
+        elif raw_code in ACTIVITY_CFG:
+            act_code = raw_code
+        else:
+            act_code = "RES"
+        conf = inf.confidence if (inf and inf.confidence) else 75
         ts = h.timestamp
         
         # Break session if there is a gap > 120s or if date crosses calendar boundary

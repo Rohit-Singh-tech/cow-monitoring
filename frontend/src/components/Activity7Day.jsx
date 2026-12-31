@@ -105,16 +105,14 @@ export default function Activity7Day({ data7Day, logs, cowId, theme, isLoading, 
 
   const labels = history.map(d => d.date ? `${d.day} (${d.date.slice(5)})` : d.day);
 
-  // Stacked Bar Chart Data — zero values render flat without fake minimum bars
+  // Stacked Bar Chart Data (4 validated ML classes)
   const barChartData = {
     labels: labels,
     datasets: [
-      { label: `Rest (${activities?.REL?.name || 'Lying'} & RES)`, data: history.map(d => d.REL), backgroundColor: activities?.REL?.color || '#8B5CF6', borderRadius: 4 },
-      { label: `RUS (${activities?.RUS?.name || 'Rumination'})`, data: history.map(d => d.RUS), backgroundColor: activities?.RUS?.color || '#06B6D4', borderRadius: 4 },
-      { label: `FEP (${activities?.FEP?.name || 'Feeding'})`, data: history.map(d => d.FEP), backgroundColor: activities?.FEP?.color || '#10B981', borderRadius: 4 },
-      { label: `MOV (${activities?.MOV?.name || 'Active'})`, data: history.map(d => d.MOV), backgroundColor: activities?.MOV?.color || '#F59E0B', borderRadius: 4 },
-      { label: `RES (${activities?.RES?.name || 'Standing Rest'})`, data: history.map(d => d.RES), backgroundColor: activities?.RES?.color || '#64748B', borderRadius: 4 },
-      { label: `DRN / Other`, data: history.map(d => +( (d.DRN || 0) + (d.LCK || 0) + (d.OTH || 0) ).toFixed(1)), backgroundColor: activities?.DRN?.color || '#3B82F6', borderRadius: 4 }
+      { label: `REL (${activities?.REL?.name || 'Lying Rest'})`, data: history.map(d => d.REL || 0), backgroundColor: activities?.REL?.color || '#8B5CF6', borderRadius: 4 },
+      { label: `RES (${activities?.RES?.name || 'Standing Rest'})`, data: history.map(d => d.RES || 0), backgroundColor: activities?.RES?.color || '#64748B', borderRadius: 4 },
+      { label: `RUS (${activities?.RUS?.name || 'Ruminating'})`, data: history.map(d => d.RUS || 0), backgroundColor: activities?.RUS?.color || '#06B6D4', borderRadius: 4 },
+      { label: `FEP (${activities?.FEP?.name || 'Feeding'})`, data: history.map(d => d.FEP || 0), backgroundColor: activities?.FEP?.color || '#10B981', borderRadius: 4 }
     ]
   };
 
@@ -275,24 +273,20 @@ export default function Activity7Day({ data7Day, logs, cowId, theme, isLoading, 
     }
   };
 
-  // Compute Weekly Averages (use exact float values to preserve sub-hour minute and second precision)
+  // Compute Weekly Averages (4 validated classes, exact float precision)
   const avg = data7Day.weeklyAverageHours || (() => {
-    if (!history || history.length === 0) return { REL: 0, RUS: 0, FEP: 0, MOV: 0, DRN: 0 };
+    if (!history || history.length === 0) return { REL: 0, RUS: 0, FEP: 0, RES: 0 };
     const sums = history.reduce((acc, curr) => ({
       REL: acc.REL + (curr.REL || 0),
       RUS: acc.RUS + (curr.RUS || 0),
       FEP: acc.FEP + (curr.FEP || 0),
-      MOV: acc.MOV + (curr.MOV || 0),
-      RES: acc.RES + (curr.RES || 0),
-      DRN: acc.DRN + (curr.DRN || 0)
-    }), { REL: 0, RUS: 0, FEP: 0, MOV: 0, RES: 0, DRN: 0 });
+      RES: acc.RES + (curr.RES || 0)
+    }), { REL: 0, RUS: 0, FEP: 0, RES: 0 });
     return {
       REL: sums.REL / history.length,
       RUS: sums.RUS / history.length,
       FEP: sums.FEP / history.length,
-      MOV: sums.MOV / history.length,
-      RES: sums.RES / history.length,
-      DRN: sums.DRN / history.length
+      RES: sums.RES / history.length
     };
   })();
 
@@ -389,35 +383,29 @@ export default function Activity7Day({ data7Day, logs, cowId, theme, isLoading, 
           </div>
           <div className="card-body">
             <div style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0.45rem 0.65rem', background: 'var(--bg-elevated)', borderRadius: 'var(--radius-xs)', border: '1px solid var(--border-subtle)' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0.5rem 0.7rem', background: 'var(--bg-elevated)', borderRadius: 'var(--radius-xs)', border: '1px solid var(--border-subtle)' }}>
                 <span style={{ fontSize: '0.85rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '0.5rem', color: 'var(--text-primary)' }}>
-                  <i className="fa-solid fa-bed" style={{ color: '#8B5CF6' }}></i> Total Rest (REL+RES):
-                </span>
-                <strong style={{ fontFamily: 'var(--font-mono)', fontSize: '0.9rem', color: 'var(--accent-purple)' }}>{formatDetailedDuration(avg.REL)}/day</strong>
-              </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0.45rem 0.65rem', background: 'var(--bg-elevated)', borderRadius: 'var(--radius-xs)', border: '1px solid var(--border-subtle)' }}>
-                <span style={{ fontSize: '0.85rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '0.5rem', color: 'var(--text-primary)' }}>
-                  <i className="fa-solid fa-arrows-spin" style={{ color: '#06B6D4' }}></i> Standing Rumination (RUS):
+                  <i className="fa-solid fa-arrows-spin" style={{ color: '#06B6D4' }}></i> Ruminating (RUS):
                 </span>
                 <strong style={{ fontFamily: 'var(--font-mono)', fontSize: '0.9rem', color: 'var(--accent-sky)' }}>{formatDetailedDuration(avg.RUS)}/day</strong>
               </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0.45rem 0.65rem', background: 'var(--bg-elevated)', borderRadius: 'var(--radius-xs)', border: '1px solid var(--border-subtle)' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0.5rem 0.7rem', background: 'var(--bg-elevated)', borderRadius: 'var(--radius-xs)', border: '1px solid var(--border-subtle)' }}>
+                <span style={{ fontSize: '0.85rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '0.5rem', color: 'var(--text-primary)' }}>
+                  <i className="fa-solid fa-bed" style={{ color: '#8B5CF6' }}></i> Lying Rest (REL):
+                </span>
+                <strong style={{ fontFamily: 'var(--font-mono)', fontSize: '0.9rem', color: 'var(--accent-purple)' }}>{formatDetailedDuration(avg.REL)}/day</strong>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0.5rem 0.7rem', background: 'var(--bg-elevated)', borderRadius: 'var(--radius-xs)', border: '1px solid var(--border-subtle)' }}>
+                <span style={{ fontSize: '0.85rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '0.5rem', color: 'var(--text-primary)' }}>
+                  <i className="fa-solid fa-pause" style={{ color: '#64748B' }}></i> Standing Rest (RES):
+                </span>
+                <strong style={{ fontFamily: 'var(--font-mono)', fontSize: '0.9rem', color: 'var(--text-secondary)' }}>{formatDetailedDuration(avg.RES)}/day</strong>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0.5rem 0.7rem', background: 'var(--bg-elevated)', borderRadius: 'var(--radius-xs)', border: '1px solid var(--border-subtle)' }}>
                 <span style={{ fontSize: '0.85rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '0.5rem', color: 'var(--text-primary)' }}>
                   <i className="fa-solid fa-bowl-food" style={{ color: '#10B981' }}></i> Feeding (FEP):
                 </span>
                 <strong style={{ fontFamily: 'var(--font-mono)', fontSize: '0.9rem', color: 'var(--accent-emerald)' }}>{formatDetailedDuration(avg.FEP)}/day</strong>
-              </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0.45rem 0.65rem', background: 'var(--bg-elevated)', borderRadius: 'var(--radius-xs)', border: '1px solid var(--border-subtle)' }}>
-                <span style={{ fontSize: '0.85rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '0.5rem', color: 'var(--text-primary)' }}>
-                  <i className="fa-solid fa-person-walking" style={{ color: '#F59E0B' }}></i> Movement / Activity (MOV):
-                </span>
-                <strong style={{ fontFamily: 'var(--font-mono)', fontSize: '0.9rem', color: 'var(--accent-amber)' }}>{formatDetailedDuration(avg.MOV)}/day</strong>
-              </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0.45rem 0.65rem', background: 'var(--bg-elevated)', borderRadius: 'var(--radius-xs)', border: '1px solid var(--border-subtle)' }}>
-                <span style={{ fontSize: '0.85rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '0.5rem', color: 'var(--text-primary)' }}>
-                  <i className="fa-solid fa-glass-water" style={{ color: '#3B82F6' }}></i> Drinking (DRN):
-                </span>
-                <strong style={{ fontFamily: 'var(--font-mono)', fontSize: '0.9rem', color: 'var(--accent-cyan)' }}>{formatDetailedDuration(avg.DRN)}/day</strong>
               </div>
             </div>
           </div>
@@ -488,7 +476,6 @@ export default function Activity7Day({ data7Day, logs, cowId, theme, isLoading, 
               <option value="Rest">Rest</option>
               <option value="Digestion">Digestion</option>
               <option value="Nutrition">Nutrition</option>
-              <option value="Locomotion">Locomotion</option>
             </select>
             {onRefresh && (
               <button

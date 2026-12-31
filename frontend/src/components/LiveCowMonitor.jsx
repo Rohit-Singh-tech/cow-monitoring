@@ -76,13 +76,18 @@ export default function LiveCowMonitor({ currentData, accelBuffer, theme }) {
 
   const act = isStale
     ? { code: '--', name: 'No Recent Data', color: '#94A3B8', icon: 'fa-pause' }
-    : (currentActKey ? (activities[currentActKey] || actData || { name: 'Unknown', color: '#94A3B8', icon: 'fa-question' }) : ((health.movingHoursToday || 0) > 0 ? { code: 'MOV', name: 'Moving / Active', color: '#F59E0B', icon: 'fa-person-walking' } : { code: '--', name: 'No Recent Data', color: '#94A3B8', icon: 'fa-pause' }));
+    : (currentActKey ? (activities[currentActKey] || actData || { code: currentActKey, name: currentActKey, color: '#94A3B8', icon: 'fa-pause' }) : { code: '--', name: 'No Recent Data', color: '#94A3B8', icon: 'fa-pause' });
+
+  const isHeatFlagged = !isStale && Boolean(health.isHeatDetected);
+  const estrusPct = isStale ? 0 : Number(health.estrusProbabilityPercent || 0);
+  const estrusAlertLevel = isStale
+    ? 'NORMAL'
+    : (health.estrusAlertLevel || ml.heat_detection?.alert_level || (isHeatFlagged ? 'HIGH' : (estrusPct >= 45 ? 'MODERATE' : 'NORMAL')));
 
   const isHighRisk = !isStale && (
-                     healthDecision === 'HIGH_RISK' || 
-                     healthDecision === 'ESTRUS_ALERT' || 
-                     Boolean(health.isHeatDetected) ||
-                     (typeof health.estrusProbabilityPercent === 'number' && health.estrusProbabilityPercent > 70));
+                     healthDecision === 'HIGH_RISK' ||
+                     healthDecision === 'ESTRUS_ALERT' ||
+                     isHeatFlagged);
 
   const gridLineColor = theme === 'light' ? 'rgba(0, 0, 0, 0.06)' : 'rgba(255, 255, 255, 0.06)';
   const chartTickColor = theme === 'light' ? '#475569' : '#94A3B8';
@@ -174,25 +179,30 @@ export default function LiveCowMonitor({ currentData, accelBuffer, theme }) {
     }
   };
 
-  // Activity Donut Chart Config (Calculates exact monitored breakdown)
+  // Activity Donut Chart Config (4 validated ML classes)
   const rumHours = Number(health.ruminationHoursToday || 0);
   const lyingHours = Number(health.lyingHoursToday || 0);
   const feedHours = Number(health.feedingHoursToday || 0);
-  const moveHours = Number(health.movingHoursToday || 0);
   const monitoredHours = Number(health.monitoredHoursToday || 0);
-  const otherHours = +Math.max(0, monitoredHours - (rumHours + lyingHours + feedHours + moveHours)).toFixed(1);
+  const standingHours = health.standingRestHoursToday !== undefined
+    ? Number(health.standingRestHoursToday || 0)
+    : +Math.max(0, monitoredHours - (rumHours + lyingHours + feedHours)).toFixed(2);
 
   const pieData = {
-    labels: ['Rumination', 'Lying Rest', 'Feeding', 'Moving', 'Standing/Other'],
+    labels: ['Ruminating (RUS)', 'Lying Rest (REL)', 'Standing Rest (RES)', 'Feeding (FEP)'],
     datasets: [{
       data: [
         rumHours,
         lyingHours,
-        feedHours,
-        moveHours,
-        otherHours
+        standingHours,
+        feedHours
       ],
-      backgroundColor: [activities?.RUS?.color || '#06B6D4', activities?.REL?.color || '#8B5CF6', activities?.FEP?.color || '#10B981', activities?.MOV?.color || '#F59E0B', activities?.RES?.color || '#64748B'],
+      backgroundColor: [
+        activities?.RUS?.color || '#06B6D4',
+        activities?.REL?.color || '#8B5CF6',
+        activities?.RES?.color || '#64748B',
+        activities?.FEP?.color || '#10B981'
+      ],
       borderColor: theme === 'light' ? '#FFFFFF' : 'rgba(8, 18, 13, 0.95)',
       borderWidth: 2,
       hoverOffset: 6
@@ -229,7 +239,9 @@ export default function LiveCowMonitor({ currentData, accelBuffer, theme }) {
 
   const latestT = currentData.liveTelemetry || { x: 0, y: 0, z: 0, magnitude: 0 };
   const anomalyScore = ml.anomaly_detection?.score || 0;
-  const confidence = ml.activity?.confidence ? ml.activity.confidence * 100 : (actData.confidence || 85.8);
+  const confidence = ml.activity?.confidence ? ml.activity.confidence * 100 : (actData.confidence || 0);
+  const classProbs = ml.activity?.probabilities || null;
+  const activityKeys = Object.keys(activities || {}).length > 0 ? Object.keys(activities) : ['RUS', 'FEP', 'REL', 'RES'];
 
   return (
     <div>
@@ -373,11 +385,17 @@ export default function LiveCowMonitor({ currentData, accelBuffer, theme }) {
             </span>
           </div>
           <div>
-            <div className="metric-value" style={{ color: isHighRisk ? 'var(--accent-rose)' : 'var(--text-primary)' }}>
-              {isStale ? 0 : (health.estrusProbabilityPercent || 0)}%
+            <div className="metric-value" style={{ color: isHeatFlagged ? 'var(--accent-rose)' : (estrusAlertLevel === 'MODERATE' ? 'var(--accent-amber)' : 'var(--text-primary)') }}>
+              {estrusPct}%
             </div>
             <div className="metric-title">ESTRUS PROBABILITY</div>
-            <div className="metric-footer">{isStale ? 'No Telemetry Today' : (isHighRisk ? '🚨 Estrus Flagged (In Heat)' : 'Environmental & Cycle')}</div>
+            <div className="metric-footer">
+              {isStale
+                ? 'No Telemetry Today'
+                : (isHeatFlagged
+                    ? 'Estrus Confirmed (Sustained)'
+                    : (estrusAlertLevel === 'MODERATE' ? 'Mild Restlessness — Monitor' : 'Normal (Not in Heat)'))}
+            </div>
           </div>
         </div>
 
@@ -441,10 +459,10 @@ export default function LiveCowMonitor({ currentData, accelBuffer, theme }) {
 
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: '0.85rem', paddingTop: '0.75rem', borderTop: '1px solid var(--border-subtle)', flexWrap: 'wrap', gap: '0.5rem' }}>
               <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
-                <span className="code-badge" style={{ background: 'rgba(56, 189, 248, 0.2)', color: 'var(--accent-sky)', border: '1px solid var(--accent-sky)' }}>X: {Number(latestT.x || 0).toFixed(3)}g</span>
-                <span className="code-badge" style={{ background: 'rgba(52, 211, 153, 0.2)', color: 'var(--accent-emerald)', border: '1px solid var(--accent-emerald)' }}>Y: {Number(latestT.y || 0).toFixed(3)}g</span>
-                <span className="code-badge" style={{ background: 'rgba(167, 139, 250, 0.2)', color: 'var(--accent-purple)', border: '1px solid var(--accent-purple)' }}>Z: {Number(latestT.z || 0).toFixed(3)}g</span>
-                <span className="code-badge" style={{ background: 'rgba(251, 191, 36, 0.2)', color: 'var(--accent-amber)', border: '1px solid var(--accent-amber)' }}>|a|: {Number(latestT.magnitude || 0).toFixed(3)}g</span>
+                <span className="code-badge" style={{ background: 'rgba(56, 189, 248, 0.2)', color: 'var(--accent-sky)', border: '1px solid var(--accent-sky)' }}>X: {Number(latestT.x || 0).toFixed(2)} m/s²</span>
+                <span className="code-badge" style={{ background: 'rgba(52, 211, 153, 0.2)', color: 'var(--accent-emerald)', border: '1px solid var(--accent-emerald)' }}>Y: {Number(latestT.y || 0).toFixed(2)} m/s²</span>
+                <span className="code-badge" style={{ background: 'rgba(167, 139, 250, 0.2)', color: 'var(--accent-purple)', border: '1px solid var(--accent-purple)' }}>Z: {Number(latestT.z || 0).toFixed(2)} m/s²</span>
+                <span className="code-badge" style={{ background: 'rgba(251, 191, 36, 0.2)', color: 'var(--accent-amber)', border: '1px solid var(--accent-amber)' }}>|a|: {Number(latestT.magnitude || 0).toFixed(2)} m/s²</span>
               </div>
               <div style={{ color: 'var(--text-muted)', fontSize: '0.725rem', fontFamily: 'var(--font-mono)', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
                 {latestT.timestamp && (
@@ -488,38 +506,52 @@ export default function LiveCowMonitor({ currentData, accelBuffer, theme }) {
 
       </div>
 
-      {/* Activity Classifications Legend */}
+      {/* Activity Classifications Legend (Validated High-Precision Classes) */}
       <div className="glass-panel" style={{ padding: '1.15rem 1.4rem' }}>
-        <div style={{ fontSize: '0.825rem', fontWeight: 800, color: 'var(--text-primary)', marginBottom: '0.85rem', display: 'flex', alignItems: 'center', gap: '0.5rem', textTransform: 'uppercase', letterSpacing: '0.04em', fontFamily: 'var(--font-display)' }}>
-          <i className="fa-solid fa-tags" style={{ color: 'var(--accent-cyan)' }}></i>
-          NEURAL NETWORK CLASSIFICATION LABELS (11 CLASSES):
+        <div style={{ fontSize: '0.825rem', fontWeight: 800, color: 'var(--text-primary)', marginBottom: '0.85rem', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem', textTransform: 'uppercase', letterSpacing: '0.04em', fontFamily: 'var(--font-display)' }}>
+          <span style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+            <i className="fa-solid fa-tags" style={{ color: 'var(--accent-cyan)' }}></i>
+            VALIDATED ML CLASSIFICATION LABELS ({activityKeys.length} CLASSES — v{ml.model_version || '3.0.0'}):
+          </span>
+          <span style={{ fontSize: '0.7rem', color: 'var(--text-muted)', fontWeight: 600, textTransform: 'none' }}>
+            ETC & insufficient-data classes removed for balanced precision
+          </span>
         </div>
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(200px, 1fr))', gap: '0.65rem' }}>
-          {['RES', 'RUS', 'MOV', 'FEP', 'DRN', 'LCK', 'REL', 'URI', 'DEF', 'ATT', 'OTH'].map((key) => {
-            const item = activities[key] || activities['OTH'] || { name: 'Unknown', color: '#94A3B8', icon: 'fa-question' };
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: '0.65rem' }}>
+          {activityKeys.map((key) => {
+            const item = activities[key] || { code: key, name: key, color: '#94A3B8', icon: 'fa-question' };
             const isCurrent = key === currentActKey;
+            const probPct = !isStale && classProbs && classProbs[key] !== undefined ? Math.round(classProbs[key] * 100) : null;
             return (
               <div 
                 key={key} 
                 style={{ 
                   display: 'flex', 
                   alignItems: 'center', 
+                  justifyContent: 'space-between',
                   gap: '0.6rem', 
-                  padding: '0.45rem 0.65rem', 
+                  padding: '0.55rem 0.75rem', 
                   borderRadius: 'var(--radius-sm)', 
                   background: isCurrent ? (theme === 'light' ? '#e2f2e6' : 'linear-gradient(90deg, rgba(16, 185, 129, 0.25) 0%, rgba(6, 182, 212, 0.15) 100%)') : 'var(--bg-elevated)', 
                   border: isCurrent ? '1px solid var(--accent-emerald)' : '1px solid var(--border-subtle)',
-                  fontSize: '0.775rem',
+                  fontSize: '0.8rem',
                   transition: 'all 0.2s ease'
                 }}
               >
-                <div style={{ width: '24px', height: '24px', borderRadius: '4px', background: `${item.color}25`, color: item.color, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '0.75rem', flexShrink: 0 }}>
-                  <i className={`fa-solid ${item.icon}`}></i>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+                  <div style={{ width: '26px', height: '26px', borderRadius: '4px', background: `${item.color}25`, color: item.color, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '0.78rem', flexShrink: 0 }}>
+                    <i className={`fa-solid ${item.icon}`}></i>
+                  </div>
+                  <div>
+                    <strong style={{ color: 'var(--text-primary)', fontFamily: 'var(--font-mono)' }}>{item.code}:</strong>{' '}
+                    <span style={{ color: isCurrent ? 'var(--accent-emerald)' : 'var(--text-secondary)', fontWeight: isCurrent ? 800 : 600 }}>{item.name}</span>
+                  </div>
                 </div>
-                <div>
-                  <strong style={{ color: 'var(--text-primary)', fontFamily: 'var(--font-mono)' }}>{item.code}:</strong>{' '}
-                  <span style={{ color: isCurrent ? 'var(--accent-emerald)' : 'var(--text-secondary)', fontWeight: isCurrent ? 800 : 600 }}>{item.name}</span>
-                </div>
+                {probPct !== null && (
+                  <span style={{ fontFamily: 'var(--font-mono)', fontSize: '0.75rem', fontWeight: 800, color: isCurrent ? 'var(--accent-emerald)' : 'var(--text-muted)' }}>
+                    {probPct}%
+                  </span>
+                )}
               </div>
             );
           })}

@@ -11,7 +11,7 @@ class Settings(BaseSettings):
     # Database Settings
     DATABASE_URL: str = os.getenv(
         "DATABASE_URL", 
-        "postgresql://ble_sense_p1fq_user:U99Ev57Lm8lijJSo80lznjCDxp0KjHo8@dpg-dapn2h8u01pc73d894bg-a.ohio-postgres.render.com/ble_sense_p1fq"
+        "postgresql://ble_sense_hgby_user:4fdba0DuGUNIbm0W6PFsyTigV4741OFx@dpg-dcqv043l550s73d3r64g-a.ohio-postgres.render.com/ble_sense_hgby"
     )
     
     # CORS Settings

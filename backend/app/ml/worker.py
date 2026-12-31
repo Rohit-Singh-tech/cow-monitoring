@@ -125,7 +125,7 @@ def update_daily_summaries(db, target_date=None):
                     COALESCE(SUM(CASE WHEN m.activity_code IN ('REL', 'RES') THEN 1 ELSE 0 END), 0) as lying_count,
                     COALESCE(SUM(CASE WHEN m.activity_code IN ('FEP', 'FED', 'GRZ', 'FES') THEN 1 ELSE 0 END), 0) as feed_count,
                     COALESCE(SUM(CASE WHEN m.activity_code IN ('MOV', 'ATT') THEN 1 ELSE 0 END), 0) as move_count,
-                    COALESCE(SUM(CASE WHEN m.is_heat = TRUE THEN 1 ELSE 0 END), 0) as heat_count
+                    COALESCE(SUM(CASE WHEN m.is_heat = TRUE AND m.heat_probability >= 0.70 THEN 1 ELSE 0 END), 0) as heat_count
                 FROM datalogger_headers h
                 LEFT JOIN ml_inferences m ON h.id = m.header_id
                 WHERE h.device_id = :dev AND DATE(h.timestamp) = :target_date

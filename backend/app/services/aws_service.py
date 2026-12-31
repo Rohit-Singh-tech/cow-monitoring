@@ -15,25 +15,19 @@ from datetime import datetime, timezone, timedelta, date
 from typing import Dict, Any, List, Optional
 
 from app.config import settings
-from app.ml.model_loader import get_ml_manager
+from app.ml.model_loader import get_ml_manager, evaluate_session_estrus
+from app.ml.feature_extractor import normalize_accel_to_ms2
 
 logger = logging.getLogger("cow_logger.aws_service")
 
-# Activity metadata mapping
+# Validated high-precision activity metadata mapping (ML v3.0.0)
+# Dropped: ETC (non-activity), MOV/LCK/ATT/DEF/URI (insufficient/poor CV),
+# and DRN/FES/GRZ/SLT/BMN/ESC (incompatible g-unit sensor orientation).
 ACTIVITY_MAP = {
-    "RES": {"code": "RES", "name": "Standing Rest", "color": "#64748b", "icon": "fa-pause", "category": "Normal"},
-    "RUS": {"code": "RUS", "name": "Ruminating", "color": "#06b6d4", "icon": "fa-arrows-spin", "category": "Normal"},
-    "MOV": {"code": "MOV", "name": "Walking / Moving", "color": "#f59e0b", "icon": "fa-person-walking", "category": "Active"},
-    "FEP": {"code": "FEP", "name": "Feeding", "color": "#10b981", "icon": "fa-bowl-food", "category": "Normal"},
-    "FED": {"code": "FEP", "name": "Feeding", "color": "#10b981", "icon": "fa-bowl-food", "category": "Normal"},
-    "DRN": {"code": "DRN", "name": "Drinking Water", "color": "#3b82f6", "icon": "fa-glass-water", "category": "Normal"},
-    "LCK": {"code": "LCK", "name": "Licking", "color": "#ec4899", "icon": "fa-hand-sparkles", "category": "Normal"},
-    "REL": {"code": "REL", "name": "Lying Rest", "color": "#8b5cf6", "icon": "fa-bed", "category": "Normal"},
-    "URI": {"code": "URI", "name": "Urinating", "color": "#eab308", "icon": "fa-droplet", "category": "Normal"},
-    "DEF": {"code": "DEF", "name": "Defecating", "color": "#a16207", "icon": "fa-circle-dot", "category": "Normal"},
-    "ATT": {"code": "ATT", "name": "Aggressive / Attacking", "color": "#ef4444", "icon": "fa-triangle-exclamation", "category": "Active"},
-    "GRZ": {"code": "FEP", "name": "Grazing Field", "color": "#10b981", "icon": "fa-bowl-food", "category": "Normal"},
-    "ETC": {"code": "ETC", "name": "Other Activity", "color": "#94a3b8", "icon": "fa-ellipsis", "category": "Other"}
+    "RUS": {"code": "RUS", "name": "Ruminating", "color": "#06b6d4", "icon": "fa-arrows-spin", "category": "Digestion"},
+    "FEP": {"code": "FEP", "name": "Feeding", "color": "#10b981", "icon": "fa-bowl-food", "category": "Nutrition"},
+    "REL": {"code": "REL", "name": "Lying Rest", "color": "#8b5cf6", "icon": "fa-bed", "category": "Rest"},
+    "RES": {"code": "RES", "name": "Standing Rest", "color": "#64748b", "icon": "fa-pause", "category": "Rest"},
 }
 
 import os
@@ -698,16 +692,23 @@ class AwsTelemetryService:
             epoch_val = int(pkt.get("Epoch", dt.timestamp()))
             pred_cache_key = f"{device_id}_{epoch_val}_{len(raw_pts)}"
 
-            x_buf = [float(raw_pts[j]) for j in range(0, len(raw_pts), 3)]
-            y_buf = [float(raw_pts[j+1]) for j in range(0, len(raw_pts), 3)]
-            z_buf = [float(raw_pts[j+2]) for j in range(0, len(raw_pts), 3)]
+            x_raw = [float(raw_pts[j]) for j in range(0, len(raw_pts), 3)]
+            y_raw = [float(raw_pts[j+1]) for j in range(0, len(raw_pts), 3)]
+            z_raw = [float(raw_pts[j+2]) for j in range(0, len(raw_pts), 3)]
 
-            # Check ML prediction memoization cache
-            if pred_cache_key in _ML_PREDICTION_CACHE:
-                pred = _ML_PREDICTION_CACHE[pred_cache_key]
+            # Decode AWS unsigned uint8 two's-complement counts -> physical m/s^2
+            x_ms2, y_ms2, z_ms2, unit_fmt = normalize_accel_to_ms2(x_raw, y_raw, z_raw)
+            x_buf = [round(float(v), 3) for v in x_ms2]
+            y_buf = [round(float(v), 3) for v in y_ms2]
+            z_buf = [round(float(v), 3) for v in z_ms2]
+
+            # Include model version in memoization key so v2 predictions are never reused
+            pred_key_v = f"{pred_cache_key}_{manager.metadata.get('model_version', '3')}"
+            if pred_key_v in _ML_PREDICTION_CACHE:
+                pred = _ML_PREDICTION_CACHE[pred_key_v]
             else:
                 pred = manager.predict(x_buf, y_buf, z_buf)
-                _ML_PREDICTION_CACHE[pred_cache_key] = pred
+                _ML_PREDICTION_CACHE[pred_key_v] = pred
 
             processed.append({
                 "device_id": str(device_id),
@@ -716,6 +717,7 @@ class AwsTelemetryService:
                 "x_buf": x_buf,
                 "y_buf": y_buf,
                 "z_buf": z_buf,
+                "unit_format": unit_fmt,
                 "ml_inference": pred
             })
 
@@ -1170,14 +1172,14 @@ class AwsTelemetryService:
                 last_dash["isStale"] = False
                 h_status = last_dash.get("healthStatus", {})
                 if h_status.get("health_risk_decision") in ["NO_DATA", None]:
-                    is_heat = h_status.get("isHeatDetected") or (h_status.get("estrusProbabilityPercent", 0) > 50)
+                    is_heat = bool(h_status.get("isHeatDetected"))
                     h_status["health_risk_decision"] = "HIGH_RISK" if is_heat else "HEALTHY"
 
                 if not last_dash.get("currentActivity", {}).get("code"):
-                    m_h = h_status.get("movingHoursToday", 0.0) or 0.0
                     r_h = h_status.get("ruminationHoursToday", 0.0) or 0.0
+                    l_h = h_status.get("lyingHoursToday", 0.0) or 0.0
                     f_h = h_status.get("feedingHoursToday", 0.0) or 0.0
-                    code = "MOV" if (m_h > r_h and m_h > f_h) else ("FEP" if f_h > r_h else ("RUS" if r_h > 0 else "RES"))
+                    code = "FEP" if (f_h > r_h and f_h > l_h) else ("REL" if l_h > r_h else ("RUS" if r_h > 0 else "RES"))
                     act_info = ACTIVITY_MAP.get(code, ACTIVITY_MAP["RES"])
                     last_dash["currentActivity"] = {
                         "code": code,
@@ -1272,29 +1274,23 @@ class AwsTelemetryService:
 
         mon_hrs = round(min(day_cap, max(0.0, mon_hrs)), 2)
 
-        counts = {"RUS": 0, "REL": 0, "FEP": 0, "MOV": 0, "RES": 0, "HEAT": 0}
+        counts = {"RUS": 0, "REL": 0, "FEP": 0, "RES": 0}
+        heat_probs = []
         for p in pkts:
             inf = p.get("ml_inference", {})
             act_info = inf.get("activity", {})
             code = act_info.get("code")
-            if code == "RUS":
-                counts["RUS"] += 1
-            elif code == "REL":
-                counts["REL"] += 1
-            elif code in ["FEP", "FED", "GRZ"]:
-                counts["FEP"] += 1
-            elif code == "MOV":
-                counts["MOV"] += 1
-            elif code == "RES":
+            if code in counts:
+                counts[code] += 1
+            else:
                 counts["RES"] += 1
-
-            if inf.get("heat_detection", {}).get("in_heat"):
-                counts["HEAT"] += 1
+            heat_probs.append(float(inf.get("heat_detection", {}).get("heat_probability", 0.0)))
 
         r_hrs = min(mon_hrs, round((counts["RUS"] / tot) * mon_hrs, 2))
         l_hrs = min(mon_hrs, round((counts["REL"] / tot) * mon_hrs, 2))
+        s_hrs = min(mon_hrs, round((counts["RES"] / tot) * mon_hrs, 2))
         f_hrs = min(mon_hrs, round((counts["FEP"] / tot) * mon_hrs, 2))
-        m_hrs = min(mon_hrs, round((counts["MOV"] / tot) * mon_hrs, 2))
+        m_hrs = 0.0
 
         if mon_hrs > 0:
             if r_hrs >= 5.0:
@@ -1302,27 +1298,34 @@ class AwsTelemetryService:
             elif r_hrs > 0:
                 expected_rum = max(1.0, min(8.0, mon_hrs * 0.35))
                 rum_pct = min(1.0, r_hrs / expected_rum)
-                act_bonus = min(20, int(((f_hrs + m_hrs) / max(1.0, mon_hrs)) * 30))
+                act_bonus = min(20, int((f_hrs / max(1.0, mon_hrs)) * 30))
                 h_score = min(100, max(70, int(rum_pct * 75) + act_bonus + 10))
             else:
-                # Active daytime foraging and mobility cycle (MOV/FEP)
-                if (f_hrs > 0 or m_hrs > 0 or l_hrs > 0):
-                    h_score = min(95, max(75, 75 + int(min(20, (f_hrs + m_hrs) * 2))))
+                if (f_hrs > 0 or l_hrs > 0 or s_hrs > 0):
+                    h_score = min(95, max(70, 75 + int(min(15, f_hrs * 2))))
                 else:
                     h_score = 50
         else:
             h_score = 0
 
-        e_idx = int((counts["HEAT"] / tot) * 100)
+        # Sustained multi-packet estrus confirmation (eliminates single-packet false alarms!)
+        mgr = get_ml_manager()
+        rum_ratio = counts["RUS"] / float(tot) if tot > 0 else 0.0
+        estrus_eval = evaluate_session_estrus(heat_probs, rumination_ratio=rum_ratio, cfg=mgr.estrus_config)
+        e_idx = estrus_eval["session_probability_percent"]
 
         return {
             "total_packets": tot,
             "monitored_hours": mon_hrs,
             "rum_hours": r_hrs,
             "lying_hours": l_hrs,
+            "standing_hours": s_hrs,
             "feed_hours": f_hrs,
             "move_hours": m_hrs,
-            "heat_count": counts["HEAT"],
+            "heat_count": estrus_eval["high_packet_count"],
+            "is_heat_detected": estrus_eval["is_heat_detected"],
+            "estrus_alert_level": estrus_eval["alert_level"],
+            "estrus_diagnostics": estrus_eval,
             "counts": counts,
             "health_score": h_score,
             "estrus_index": min(100, e_idx)
@@ -1426,23 +1429,33 @@ class AwsTelemetryService:
         act_code = latest_ml["activity"]["code"]
         act_info = ACTIVITY_MAP.get(act_code, ACTIVITY_MAP["RES"])
 
-        is_heat = latest_ml["heat_detection"]["in_heat"] or (counts["HEAT"] > 0)
-        heat_prob_pct = int(latest_ml["heat_detection"]["heat_probability"] * 100)
-        health_risk = latest_ml.get("health_risk_decision", "HEALTHY")
+        is_heat = bool(metrics.get("is_heat_detected", False))
+        heat_prob_pct = int(metrics.get("estrus_index", 0))
+        session_heat_alert = metrics.get("estrus_alert_level", "NORMAL")
+        estrus_eval = metrics.get("estrus_diagnostics", {})
+        latest_anom = latest_ml.get("anomaly_detection", {})
 
-        if is_heat and health_risk == "HEALTHY":
+        if is_heat:
             health_risk = "HIGH_RISK"
+        elif session_heat_alert == "MODERATE" or latest_anom.get("is_anomaly") or latest_ml.get("deviation_metrics", {}).get("is_deviating"):
+            health_risk = "MONITOR"
+        else:
+            health_risk = "HEALTHY"
 
         # Generate clinical recommendation
         if health_risk == "HIGH_RISK":
             if is_heat:
-                recommendation = "CRITICAL: Cow is showing signs of being in heat (estrus cycle). Action needed: Prepare for artificial insemination (breeding) in the next 12 hours."
-            elif latest_ml.get("anomaly_detection", {}).get("is_anomaly"):
-                recommendation = "CRITICAL: Unusual movement patterns detected (anomaly). Action needed: Physically check the cow for injury or sickness."
+                recommendation = (
+                    f"ALERT: Sustained restlessness detected ({estrus_eval.get('elevated_ratio', 0)*100:.0f}% elevated packets, "
+                    f"max streak {estrus_eval.get('max_consecutive_high', 0)}). Observe cow for estrus signs before scheduling AI."
+                )
             else:
-                recommendation = "CRITICAL: Health risk detected by ML models. Action needed: Physically examine the animal immediately."
+                recommendation = "CRITICAL: Health risk detected by ML models. Physically examine the animal."
         elif health_risk == "MONITOR":
-            recommendation = "MONITOR: Early behavioral deviations detected. Observe node closely over the next 6-12 hours."
+            if session_heat_alert == "MODERATE":
+                recommendation = "MONITOR: Mild elevation in movement intensity observed. Continue monitoring for sustained estrus patterns."
+            else:
+                recommendation = "MONITOR: Minor motion deviation from healthy baseline observed. Observe closely."
         else:
             recommendation = "All health parameters within normal range based on real-time AWS telemetry analysis."
 
@@ -1467,17 +1480,22 @@ class AwsTelemetryService:
                 "code": act_code,
                 "name": act_info["name"],
                 "color": act_info["color"],
-                "icon": act_info["icon"]
+                "icon": act_info["icon"],
+                "category": act_info["category"],
             },
             "healthStatus": {
                 "monitoredHoursToday": monitored_hours,
                 "ruminationHoursToday": rum_hrs,
                 "lyingHoursToday": lying_hrs,
+                "standingRestHoursToday": metrics.get("standing_hours", 0.0),
+                "totalRestHoursToday": round(lying_hrs + metrics.get("standing_hours", 0.0), 2),
                 "feedingHoursToday": feed_hrs,
-                "movingHoursToday": move_hrs,
+                "movingHoursToday": 0.0,
                 "ruminationScore": metrics["health_score"],
                 "estrusProbabilityPercent": heat_prob_pct,
                 "isHeatDetected": is_heat,
+                "estrusAlertLevel": session_heat_alert,
+                "estrusDiagnostics": estrus_eval,
                 "healthRecommendation": recommendation,
                 "health_risk_decision": health_risk
             },
@@ -1486,6 +1504,7 @@ class AwsTelemetryService:
                 "y": y_buf[-1] if y_buf else 0,
                 "z": z_buf[-1] if z_buf else 0,
                 "magnitude": mag_buf[-1] if mag_buf else 0,
+                "unit": "m/s²",
                 "timestamp": latest_ts.isoformat()
             },
             "accelBuffer": {
@@ -1493,11 +1512,21 @@ class AwsTelemetryService:
                 "x": x_buf,
                 "y": y_buf,
                 "z": z_buf,
-                "mag": mag_buf
+                "mag": mag_buf,
+                "unit": "m/s²"
             },
             "packetsBuffered": len(target_packets),
             "totalPacketsToday": metrics.get("total_packets", len(target_packets)),
-            "ml_inference": latest_ml
+            "ml_inference": {
+                **latest_ml,
+                "heat_detection": {
+                    **latest_ml.get("heat_detection", {}),
+                    "in_heat": is_heat,
+                    "session_heat_probability": round(heat_prob_pct / 100.0, 4),
+                    "alert_level": session_heat_alert,
+                },
+                "health_risk_decision": health_risk,
+            }
         }
         _LAST_VALID_DASHBOARD[clean_id] = live_payload
         _LAST_VALID_DASHBOARD[dev_key] = live_payload
@@ -1679,8 +1708,9 @@ class AwsTelemetryService:
         today_move = health.get("movingHoursToday", 0.0) or 0.0
         today_score = health.get("ruminationScore", 0) or 0
         today_estrus = health.get("estrusProbabilityPercent", 0) or 0
+        today_standing = health.get("standingRestHoursToday", 0.0) or 0.0
 
-        rum_list, lying_list, feed_list, act_list = [], [], [], []
+        rum_list, lying_list, standing_list, feed_list, act_list = [], [], [], [], []
         monitored_list, health_score_list, estrus_index_list = [], [], []
 
         for d in date_range:
@@ -1716,6 +1746,7 @@ class AwsTelemetryService:
             if s:
                 rum_list.append(s.get("rum_hours", 0.0) or 0.0)
                 lying_list.append(s.get("lying_hours", 0.0) or 0.0)
+                standing_list.append(s.get("standing_hours", 0.0) or 0.0)
                 feed_list.append(s.get("feed_hours", 0.0) or 0.0)
                 act_list.append(s.get("move_hours", 0.0) or 0.0)
                 monitored_list.append(s.get("monitored_hours", 0.0) or 0.0)
@@ -1724,6 +1755,7 @@ class AwsTelemetryService:
             elif d == today:
                 rum_list.append(today_rum)
                 lying_list.append(today_lying)
+                standing_list.append(today_standing)
                 feed_list.append(today_feed)
                 act_list.append(today_move)
                 monitored_list.append(today_mon)
@@ -1732,6 +1764,7 @@ class AwsTelemetryService:
             else:
                 rum_list.append(0.0)
                 lying_list.append(0.0)
+                standing_list.append(0.0)
                 feed_list.append(0.0)
                 act_list.append(0.0)
                 monitored_list.append(0.0)
@@ -1741,10 +1774,8 @@ class AwsTelemetryService:
         weekly_avg = {
             "RUS": round(sum(rum_list) / 7.0, 4),
             "REL": round(sum(lying_list) / 7.0, 4),
+            "RES": round(sum(standing_list) / 7.0, 4),
             "FEP": round(sum(feed_list) / 7.0, 4),
-            "MOV": round(sum(act_list) / 7.0, 4),
-            "RES": 0.0,
-            "DRN": 0.0
         }
 
         return {
@@ -1755,6 +1786,7 @@ class AwsTelemetryService:
             "dates": date_labels,
             "ruminationHours": rum_list,
             "lyingRestHours": lying_list,
+            "standingRestHours": standing_list,
             "feedingHours": feed_list,
             "activeHours": act_list,
             "monitoredHours": monitored_list,
@@ -2101,17 +2133,19 @@ class AwsTelemetryService:
             logger.debug(f"DB daily summary sync notice: {e}")
 
         # 5. Build 7-day metric arrays
-        rum_list, lying_list, feed_list, act_list = [], [], [], []
+        rum_list, lying_list, standing_list, feed_list, act_list = [], [], [], [], []
         monitored_list, health_score_list, estrus_index_list = [], [], []
 
         for d in date_range:
             d_str = d.strftime("%Y-%m-%d")
             s = _AWS_DAILY_SUMMARIES.get(clean_id, {}).get(d_str, {
                 "monitored_hours": 0.0, "rum_hours": 0.0, "lying_hours": 0.0,
-                "feed_hours": 0.0, "move_hours": 0.0, "health_score": 0, "estrus_index": 0
+                "standing_hours": 0.0, "feed_hours": 0.0, "move_hours": 0.0,
+                "health_score": 0, "estrus_index": 0
             })
             rum_list.append(s["rum_hours"])
             lying_list.append(s["lying_hours"])
+            standing_list.append(s.get("standing_hours", 0.0))
             feed_list.append(s["feed_hours"])
             act_list.append(s["move_hours"])
             monitored_list.append(s["monitored_hours"])
@@ -2121,10 +2155,8 @@ class AwsTelemetryService:
         weekly_avg = {
             "RUS": round(sum(rum_list) / 7.0, 4),
             "REL": round(sum(lying_list) / 7.0, 4),
+            "RES": round(sum(standing_list) / 7.0, 4),
             "FEP": round(sum(feed_list) / 7.0, 4),
-            "MOV": round(sum(act_list) / 7.0, 4),
-            "RES": 0.0,
-            "DRN": 0.0
         }
 
         result_7d = {
@@ -2135,6 +2167,7 @@ class AwsTelemetryService:
             "dates": date_labels,
             "ruminationHours": rum_list,
             "lyingRestHours": lying_list,
+            "standingRestHours": standing_list,
             "feedingHours": feed_list,
             "activeHours": act_list,
             "monitoredHours": monitored_list,
@@ -2349,13 +2382,11 @@ class AwsTelemetryService:
 
         if not is_stale and (mon_hours > 0 or rum_hours > 0):
             if health_decision in ["NO_DATA", None, "NORMAL"]:
-                is_heat = h.get("isHeatDetected") or (h.get("estrusProbabilityPercent", 0) > 50)
+                is_heat = bool(h.get("isHeatDetected"))
                 health_decision = "HIGH_RISK" if is_heat else "HEALTHY"
 
             if not act_code:
-                if move_hours > rum_hours and move_hours > feed_hours:
-                    act_code = "MOV"
-                elif feed_hours > rum_hours:
+                if feed_hours > rum_hours:
                     act_code = "FEP"
                 elif rum_hours > 0:
                     act_code = "RUS"
