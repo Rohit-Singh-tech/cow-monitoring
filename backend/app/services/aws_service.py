@@ -1209,74 +1209,102 @@ class AwsTelemetryService:
         cls._trigger_background_live_refresh(clean_id, target, force_refresh=True)
         return baseline
 
+    @staticmethod
+    def _dedupe_packets_by_minute(pkts: list) -> list:
+        """
+        Deduplicates packets into unique 1-minute IST slots (1 AWS packet = 1 exact minute).
+        Sorted chronologically ascending by IST timestamp.
+        When multiple packets share the exact same IST minute, keeps the latest one.
+        """
+        if not pkts:
+            return []
+        by_min = {}
+        for p in pkts:
+            ts = p.get("timestamp")
+            if ts is None:
+                continue
+            ts_ist = ts.astimezone(IST) if ts.tzinfo else ts.replace(tzinfo=timezone.utc).astimezone(IST)
+            key = (ts_ist.year, ts_ist.month, ts_ist.day, ts_ist.hour, ts_ist.minute)
+            p_copy = dict(p)
+            p_copy["timestamp"] = ts_ist
+            by_min[key] = p_copy
+        return sorted(by_min.values(), key=lambda x: x["timestamp"])
+
+    @staticmethod
+    def _recompute_7day_aggregates(data_7d: dict) -> dict:
+        """
+        Always recomputes weeklyTotalHours, weeklyAverageHours, weeklyTotalMinutes,
+        weeklyAverageMinutes, and total monitored sums directly from the 7 daily arrays
+        so Live, 7-Day Bar Chart, Weekly Average, and Logs can NEVER diverge.
+        """
+        n_days = max(1, len(data_7d.get("dates") or data_7d.get("days") or []) or 7)
+        rum = [float(x or 0.0) for x in data_7d.get("ruminationHours", [])]
+        lying = [float(x or 0.0) for x in data_7d.get("lyingRestHours", [])]
+        standing = [float(x or 0.0) for x in (data_7d.get("standingRestHours") or [0.0] * n_days)]
+        feed = [float(x or 0.0) for x in data_7d.get("feedingHours", [])]
+        mon = [float(x or 0.0) for x in data_7d.get("monitoredHours", [])]
+
+        # Pad arrays to exact length
+        while len(rum) < n_days: rum.append(0.0)
+        while len(lying) < n_days: lying.append(0.0)
+        while len(standing) < n_days: standing.append(0.0)
+        while len(feed) < n_days: feed.append(0.0)
+        while len(mon) < n_days: mon.append(0.0)
+
+        data_7d["ruminationHours"] = [round(v, 4) for v in rum[:n_days]]
+        data_7d["lyingRestHours"] = [round(v, 4) for v in lying[:n_days]]
+        data_7d["standingRestHours"] = [round(v, 4) for v in standing[:n_days]]
+        data_7d["feedingHours"] = [round(v, 4) for v in feed[:n_days]]
+        data_7d["monitoredHours"] = [round(v, 4) for v in mon[:n_days]]
+
+        # Derive exact integer minutes per day (prevents cumulative floating-point drift)
+        totals_min = {
+            "RUS": int(round(sum(data_7d["ruminationHours"]) * 60.0)),
+            "REL": int(round(sum(data_7d["lyingRestHours"]) * 60.0)),
+            "RES": int(round(sum(data_7d["standingRestHours"]) * 60.0)),
+            "FEP": int(round(sum(data_7d["feedingHours"]) * 60.0)),
+        }
+        totals_min["TOTAL"] = totals_min["RUS"] + totals_min["REL"] + totals_min["RES"] + totals_min["FEP"]
+
+        data_7d["weeklyTotalMinutes"] = totals_min
+        data_7d["weeklyAverageMinutes"] = {k: round(v / float(n_days), 2) for k, v in totals_min.items()}
+        data_7d["weeklyTotalHours"] = {k: round(v / 60.0, 4) for k, v in totals_min.items()}
+        data_7d["weeklyAverageHours"] = {k: round(v / (float(n_days) * 60.0), 4) for k, v in totals_min.items()}
+        return data_7d
+
     @classmethod
     def _calculate_day_metrics(cls, pkts: list) -> dict:
         """
         Unified single-source-of-truth calculation for daily livestock behavior metrics.
-        Used identically by Live Diagnostics, 7-Day Analytics, and Node Directory.
+        STRICT 1-PACKET = 1-MINUTE ACCOUNTING (matches AWS 60s upload cadence exactly):
+          - Deduplicates same-minute packets in IST
+          - Every unique packet = exactly 1 minute (never inflated by offline gaps)
+          - sum(counts.values()) == total_packets == monitored_minutes == sum(transition_logs.durationMinutes)
         """
-        tot = len(pkts)
+        unique_pkts = cls._dedupe_packets_by_minute(pkts)
+        tot = len(unique_pkts)
         if tot == 0:
             return {
                 "total_packets": 0,
+                "monitored_minutes": 0,
                 "monitored_hours": 0.0,
                 "rum_hours": 0.0,
                 "lying_hours": 0.0,
+                "standing_hours": 0.0,
                 "feed_hours": 0.0,
                 "move_hours": 0.0,
                 "heat_count": 0,
-                "counts": {"RUS": 0, "REL": 0, "FEP": 0, "MOV": 0, "RES": 0, "HEAT": 0},
+                "is_heat_detected": False,
+                "estrus_alert_level": "NORMAL",
+                "estrus_diagnostics": {},
+                "counts": {"RUS": 0, "REL": 0, "FEP": 0, "RES": 0},
                 "health_score": 0,
                 "estrus_index": 0
             }
 
-        first_epoch = pkts[0].get("epoch") or (pkts[0]["timestamp"].timestamp() if pkts[0].get("timestamp") else 0)
-        last_epoch = pkts[-1].get("epoch") or (pkts[-1]["timestamp"].timestamp() if pkts[-1].get("timestamp") else 0)
-        
-        first_dt = datetime.fromtimestamp(first_epoch, tz=IST) if first_epoch > 0 else None
-        last_dt = datetime.fromtimestamp(last_epoch, tz=IST) if last_epoch > 0 else None
-        now_ist = datetime.now(IST)
-
-        # Check if this day is today in IST
-        is_today = bool((first_dt and first_dt.date() == now_ist.date()) or (last_dt and last_dt.date() == now_ist.date()))
-
-        if is_today:
-            midnight_today = now_ist.replace(hour=0, minute=0, second=0, microsecond=0)
-            day_cap = max(0.1, (now_ist - midnight_today).total_seconds() / 3600.0)
-        else:
-            day_cap = 24.0
-
-        # Calculate time span of actual observations throughout the day
-        if last_epoch >= first_epoch and first_epoch > 0:
-            # Check for large offline gaps (> 30 minutes)
-            total_offline_secs = 0.0
-            if tot > 1:
-                for i in range(1, tot):
-                    prev_ep = pkts[i-1].get("epoch") or (pkts[i-1]["timestamp"].timestamp() if pkts[i-1].get("timestamp") else 0)
-                    curr_ep = pkts[i].get("epoch") or (pkts[i]["timestamp"].timestamp() if pkts[i].get("timestamp") else 0)
-                    gap = curr_ep - prev_ep
-                    if gap > 1800:  # > 30 mins indicates collar was offline / disconnected
-                        total_offline_secs += (gap - 180)
-
-            active_secs = max(0.0, (last_epoch - first_epoch) - total_offline_secs)
-            span_hrs = (active_secs + AWS_PACKET_INTERVAL_SECONDS) / 3600.0
-
-            if tot >= 10:
-                # Device is periodically transmitting samples across the observation window
-                mon_hrs = min(day_cap, span_hrs)
-            else:
-                # Sparse packets: credit packet count or span, whichever is bounded
-                packet_hrs = (tot * AWS_PACKET_INTERVAL_SECONDS) / 3600.0
-                mon_hrs = min(day_cap, max(span_hrs, packet_hrs))
-        else:
-            packet_hrs = (tot * AWS_PACKET_INTERVAL_SECONDS) / 3600.0
-            mon_hrs = min(day_cap, packet_hrs)
-
-        mon_hrs = round(min(day_cap, max(0.0, mon_hrs)), 2)
-
         counts = {"RUS": 0, "REL": 0, "FEP": 0, "RES": 0}
         heat_probs = []
-        for p in pkts:
+        for p in unique_pkts:
             inf = p.get("ml_inference", {})
             act_info = inf.get("activity", {})
             code = act_info.get("code")
@@ -1286,13 +1314,15 @@ class AwsTelemetryService:
                 counts["RES"] += 1
             heat_probs.append(float(inf.get("heat_detection", {}).get("heat_probability", 0.0)))
 
-        r_hrs = min(mon_hrs, round((counts["RUS"] / tot) * mon_hrs, 2))
-        l_hrs = min(mon_hrs, round((counts["REL"] / tot) * mon_hrs, 2))
-        s_hrs = min(mon_hrs, round((counts["RES"] / tot) * mon_hrs, 2))
-        f_hrs = min(mon_hrs, round((counts["FEP"] / tot) * mon_hrs, 2))
+        # EXACT 1 packet = 1 minute (60s) — ZERO gap inflation, ZERO rounding drift!
+        mon_hrs = round(tot / 60.0, 4)
+        r_hrs = round(counts["RUS"] / 60.0, 4)
+        l_hrs = round(counts["REL"] / 60.0, 4)
+        s_hrs = round(counts["RES"] / 60.0, 4)
+        f_hrs = round(counts["FEP"] / 60.0, 4)
         m_hrs = 0.0
 
-        if mon_hrs > 0:
+        if tot > 0:
             if r_hrs >= 5.0:
                 h_score = min(100, 85 + int((r_hrs / 8.0) * 15))
             elif r_hrs > 0:
@@ -1316,6 +1346,7 @@ class AwsTelemetryService:
 
         return {
             "total_packets": tot,
+            "monitored_minutes": tot,
             "monitored_hours": mon_hrs,
             "rum_hours": r_hrs,
             "lying_hours": l_hrs,
@@ -1778,7 +1809,7 @@ class AwsTelemetryService:
             "FEP": round(sum(feed_list) / 7.0, 4),
         }
 
-        return {
+        return cls._recompute_7day_aggregates({
             "cowId": f"aws-{clean_id}",
             "device_id": str(clean_id),
             "source": "aws_api",
@@ -1794,7 +1825,7 @@ class AwsTelemetryService:
             "estrusIndices": estrus_index_list,
             "estrusAlerts": [],
             "weeklyAverageHours": weekly_avg
-        }
+        })
 
     @classmethod
     def get_7day_activity(cls, device_id: str, force_refresh: bool = False) -> dict:
@@ -1841,36 +1872,23 @@ class AwsTelemetryService:
             is_valid_7d = True
 
         if is_valid_7d:
-            d_str = today.strftime("%Y-%m-%d")
-            today_s = _AWS_DAILY_SUMMARIES.get(clean_id, {}).get(d_str) or _AWS_DAILY_SUMMARIES.get(dev_key, {}).get(d_str)
-            last_dash = _LAST_VALID_DASHBOARD.get(clean_id) or _LAST_VALID_DASHBOARD.get(dev_key)
-            best_mon = last_7d.get("monitoredHours", [])[-1] if last_7d.get("monitoredHours") else 0.0
-            best_rum = last_7d.get("ruminationHours", [])[-1] if last_7d.get("ruminationHours") else 0.0
-            if today_s:
-                if (today_s.get("monitored_hours", 0.0) or 0.0) > best_mon:
-                    best_mon = today_s["monitored_hours"]
-                    best_rum = today_s.get("rum_hours", 0.0)
-            if last_dash:
-                dash_mon = last_dash.get("healthStatus", {}).get("monitoredHoursToday", 0.0) or 0.0
-                if dash_mon > best_mon:
-                    best_mon = dash_mon
-                    best_rum = last_dash.get("healthStatus", {}).get("ruminationHoursToday", 0.0) or 0.0
-            if best_mon > 0 and last_7d.get("monitoredHours"):
-                last_7d["monitoredHours"][-1] = best_mon
-                last_7d["ruminationHours"][-1] = best_rum
-                if today_s:
-                    if last_7d.get("activeHours") and len(last_7d["activeHours"]) > 0:
-                        last_7d["activeHours"][-1] = today_s.get("move_hours", 0.0)
-                    if last_7d.get("feedingHours") and len(last_7d["feedingHours"]) > 0:
-                        last_7d["feedingHours"][-1] = today_s.get("feed_hours", 0.0)
-                    if last_7d.get("lyingRestHours") and len(last_7d["lyingRestHours"]) > 0:
-                        last_7d["lyingRestHours"][-1] = today_s.get("lying_hours", 0.0)
-                    if last_7d.get("healthScores") and len(last_7d["healthScores"]) > 0:
-                        last_7d["healthScores"][-1] = today_s.get("health_score", 100)
-                if last_dash and "healthStatus" in last_dash:
-                    last_dash["healthStatus"]["monitoredHoursToday"] = best_mon
-                    last_dash["healthStatus"]["ruminationHoursToday"] = best_rum
-            cls._trigger_background_7day_refresh(clean_id, force_refresh=True)
+            # Always sync EVERY day from _AWS_DAILY_SUMMARIES (never latch onto old inflated span values!)
+            for idx, d_str in enumerate(expected_dates):
+                known_s = _AWS_DAILY_SUMMARIES.get(clean_id, {}).get(d_str)
+                if known_s:
+                    last_7d["monitoredHours"][idx] = known_s.get("monitored_hours", 0.0) or 0.0
+                    last_7d["ruminationHours"][idx] = known_s.get("rum_hours", 0.0) or 0.0
+                    last_7d["lyingRestHours"][idx] = known_s.get("lying_hours", 0.0) or 0.0
+                    if "standingRestHours" not in last_7d or len(last_7d["standingRestHours"]) != len(expected_dates):
+                        last_7d["standingRestHours"] = [0.0] * len(expected_dates)
+                    last_7d["standingRestHours"][idx] = known_s.get("standing_hours", 0.0) or 0.0
+                    last_7d["feedingHours"][idx] = known_s.get("feed_hours", 0.0) or 0.0
+                    if idx < len(last_7d.get("healthScores", [])):
+                        last_7d["healthScores"][idx] = known_s.get("health_score", 0) or 0
+                    if idx < len(last_7d.get("estrusIndices", [])):
+                        last_7d["estrusIndices"][idx] = known_s.get("estrus_index", 0) or 0
+            last_7d = cls._recompute_7day_aggregates(last_7d)
+            cls._trigger_background_7day_refresh(clean_id, force_refresh=False)
             return last_7d
 
         # Strictly non-blocking baseline: Build immediate baseline from daily summaries & DB, cache it, trigger background refresh, and return
@@ -1888,40 +1906,58 @@ class AwsTelemetryService:
     @classmethod
     def _build_transition_logs_from_packets(cls, clean_id: str, pkts: list) -> list:
         """
-        Builds chronological activity transition logs from processed packets.
-        Groups adjacent packets with identical activity class (gap <= 120s, same local calendar date).
-        Returns list of structured log dictionaries in IST.
+        Builds EXACT 1-minute-synced chronological activity transition logs in IST.
+        Uses the EXACT same deduplicated 1-minute packet stream as _calculate_day_metrics:
+          - Every unique packet = exactly 1 minute (60s)
+          - Consecutive transitions are strictly chained: prev.endTime == next.startTime
+            (ZERO 1-minute gap between adjacent transitions!)
+          - Last packet of a contiguous block ends at last_pkt_ts + 60s
+          - sum(durationMinutes) == total unique packets == monitored_minutes (0-minute discrepancy!)
         """
-        if not pkts:
+        unique_pkts = cls._dedupe_packets_by_minute(pkts)
+        if not unique_pkts:
             return []
 
-        sorted_pkts = sorted(pkts, key=lambda p: p["timestamp"])
         grouped_logs = []
         current_group = None
         last_ts = None
 
-        for idx, p in enumerate(sorted_pkts):
+        for idx, p in enumerate(unique_pkts):
             inf = p.get("ml_inference", {})
             act_info_dict = inf.get("activity", {})
             act_code = act_info_dict.get("code") or "RES"
+            if act_code not in ACTIVITY_MAP:
+                act_code = "RES"
             conf = int((act_info_dict.get("confidence") or 0.85) * 100)
             ts = p["timestamp"]
-            is_gap = last_ts and (ts - last_ts).total_seconds() > 120
-            is_day_change = last_ts and (ts.date() != last_ts.date())
+            gap_secs = (ts - last_ts).total_seconds() if last_ts else 0.0
+            # Strict 1-minute continuity (allow up to 30s clock jitter); break on any dropped minute!
+            is_gap = bool(last_ts and gap_secs > 90.0)
+            is_day_change = bool(last_ts and ts.date() != last_ts.date())
 
             if current_group and current_group["activityCode"] == act_code and not is_gap and not is_day_change:
-                current_group["endTime"] = ts.isoformat()
+                current_group["_last_ts"] = ts
                 current_group["packetCount"] += 1
                 current_group["endPacketId"] = f"AWS-P{idx+1}"
                 current_group["confidenceSum"] += conf
             else:
                 if current_group:
+                    # Strictly chain consecutive sessions: prev.endTime == next.startTime
+                    if not is_gap and not is_day_change:
+                        current_group["endTime"] = ts.isoformat()
+                        current_group["_chained"] = True
+                    else:
+                        current_group["endTime"] = (current_group["_last_ts"] + timedelta(seconds=60)).isoformat()
+                        current_group["_chained"] = False
                     grouped_logs.append(current_group)
+
                 act_info = ACTIVITY_MAP.get(act_code, ACTIVITY_MAP["RES"])
                 current_group = {
-                    "logId": f"aws-{clean_id}-{int(ts.timestamp())}",
+                    "logId": f"aws-{clean_id}-{int(ts.timestamp())}-{idx+1}",
                     "startTime": ts.isoformat(),
-                    "endTime": ts.isoformat(),
+                    "endTime": (ts + timedelta(seconds=60)).isoformat(),
+                    "_last_ts": ts,
+                    "_chained": False,
                     "packetCount": 1,
                     "activityCode": act_code,
                     "activityName": act_info["name"],
@@ -1934,28 +1970,25 @@ class AwsTelemetryService:
             last_ts = ts
 
         if current_group:
+            current_group["endTime"] = (current_group["_last_ts"] + timedelta(seconds=60)).isoformat()
             grouped_logs.append(current_group)
 
         for g in grouped_logs:
-            pkt_count = g.get("packetCount", 1)
-            duration_secs = max(60, pkt_count * 60)
-            if duration_secs < 60:
-                g["durationDisplay"] = f"{duration_secs} secs"
-            elif duration_secs < 3600:
-                mins = duration_secs // 60
-                g["durationDisplay"] = f"{mins} mins" if mins > 1 else "1 min"
+            # EXACT 1 minute per unique packet — sums identically to monitored_minutes & activity_hours!
+            duration_mins = int(g.get("packetCount", 1))
+            if duration_mins < 60:
+                g["durationDisplay"] = f"{duration_mins} mins" if duration_mins > 1 else "1 min"
             else:
-                hrs = duration_secs // 3600
-                mins = round((duration_secs % 3600) / 60)
-                if mins == 60:
-                    hrs += 1
-                    mins = 0
+                hrs = duration_mins // 60
+                mins = duration_mins % 60
                 g["durationDisplay"] = f"{hrs}h {mins}m" if mins > 0 else f"{hrs}h"
             g["durationStr"] = g["durationDisplay"]
-            g["durationMinutes"] = max(1, round(duration_secs / 60))
-            g["confidencePercent"] = round(g["confidenceSum"] / pkt_count)
-            del g["packetCount"]
-            del g["confidenceSum"]
+            g["durationMinutes"] = duration_mins
+            g["confidencePercent"] = round(g["confidenceSum"] / float(duration_mins))
+            g.pop("packetCount", None)
+            g.pop("confidenceSum", None)
+            g.pop("_last_ts", None)
+            g.pop("_chained", None)
 
         return grouped_logs
 
@@ -2054,26 +2087,28 @@ class AwsTelemetryService:
 
             unfinalized_past_days.append(d)
 
-        # Automatically fetch and finalize unfinalized past days
+        # Automatically fetch and finalize unfinalized past days IN PARALLEL
         if unfinalized_past_days:
             past_logs_to_merge = []
-            for d in unfinalized_past_days:
-                d_str = d.strftime("%Y-%m-%d")
-                d_aws_fmt = d.strftime("%d-%m-%Y")
-                try:
-                    pkts = cls.get_processed_packets(clean_id, start_date=d_aws_fmt, end_date=d_aws_fmt, force_refresh=True)
-                    if pkts:
-                        cls._update_daily_summary_from_packets(clean_id, d, pkts)
-                        d_logs = cls._build_transition_logs_from_packets(clean_id, pkts)
-                        past_logs_to_merge.extend(d_logs)
-                    else:
-                        cls._update_daily_summary_from_packets(clean_id, d, [])
 
-                    if clean_id in _AWS_DAILY_SUMMARIES and d_str in _AWS_DAILY_SUMMARIES[clean_id]:
-                        _AWS_DAILY_SUMMARIES[clean_id][d_str]["is_finalized"] = True
-                    _AWS_PAST_DAYS_SCANNED.add((clean_id, d_str))
-                except Exception as e:
-                    logger.warning(f"Past day finalization error {d_aws_fmt} for dev {clean_id}: {e}")
+            def _fetch_past_day(d: date):
+                d_aws_fmt = d.strftime("%d-%m-%Y")
+                return d, cls.get_processed_packets(clean_id, start_date=d_aws_fmt, end_date=d_aws_fmt, force_refresh=False)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(unfinalized_past_days))) as ex:
+                for d, pkts in ex.map(_fetch_past_day, unfinalized_past_days):
+                    d_str = d.strftime("%Y-%m-%d")
+                    try:
+                        if pkts:
+                            cls._update_daily_summary_from_packets(clean_id, d, pkts)
+                            past_logs_to_merge.extend(cls._build_transition_logs_from_packets(clean_id, pkts))
+                        else:
+                            cls._update_daily_summary_from_packets(clean_id, d, [])
+                        if clean_id in _AWS_DAILY_SUMMARIES and d_str in _AWS_DAILY_SUMMARIES[clean_id]:
+                            _AWS_DAILY_SUMMARIES[clean_id][d_str]["is_finalized"] = True
+                        _AWS_PAST_DAYS_SCANNED.add((clean_id, d_str))
+                    except Exception as e:
+                        logger.warning(f"Past day finalization error {d_str} for dev {clean_id}: {e}")
 
             if past_logs_to_merge:
                 existing = _LAST_VALID_LOGS.get(clean_id, []) or _LAST_VALID_LOGS.get(dev_key, [])
@@ -2159,7 +2194,7 @@ class AwsTelemetryService:
             "FEP": round(sum(feed_list) / 7.0, 4),
         }
 
-        result_7d = {
+        result_7d = cls._recompute_7day_aggregates({
             "cowId": f"aws-{clean_id}",
             "device_id": str(clean_id),
             "source": "aws_api",
@@ -2175,7 +2210,7 @@ class AwsTelemetryService:
             "estrusIndices": estrus_index_list,
             "estrusAlerts": [],
             "weeklyAverageHours": weekly_avg
-        }
+        })
 
         _LAST_VALID_7DAY[clean_id] = result_7d
         _LAST_VALID_7DAY[dev_key] = result_7d
@@ -2191,8 +2226,10 @@ class AwsTelemetryService:
                     "monitoredHoursToday": s_today["monitored_hours"],
                     "ruminationHoursToday": s_today["rum_hours"],
                     "lyingHoursToday": s_today["lying_hours"],
+                    "standingRestHoursToday": s_today.get("standing_hours", 0.0),
+                    "totalRestHoursToday": round((s_today["lying_hours"] or 0.0) + (s_today.get("standing_hours", 0.0) or 0.0), 4),
                     "feedingHoursToday": s_today["feed_hours"],
-                    "movingHoursToday": s_today["move_hours"],
+                    "movingHoursToday": 0.0,
                     "ruminationScore": s_today["health_score"]
                 })
 
@@ -2246,18 +2283,9 @@ class AwsTelemetryService:
             except Exception:
                 pass
 
-        # If last_logs exists but has 0 entries for today, and today has telemetry recorded, refresh now!
-        has_today = bool(last_logs and any(l.get("startTime", "")[:10] == today_str for l in last_logs))
-        today_s = _AWS_DAILY_SUMMARIES.get(clean_id, {}).get(today_str)
-        if not has_today and today_s and (today_s.get("monitored_hours", 0.0) or 0.0) > 0:
-            try:
-                cls._refresh_7day_and_logs(clean_id, force_refresh=False)
-                last_logs = _LAST_VALID_LOGS.get(clean_id) or _LAST_VALID_LOGS.get(dev_key) or last_logs
-            except Exception as e:
-                logger.warning(f"On-demand logs refresh for dev {clean_id}: {e}")
-
+        # Strictly non-blocking: NEVER run _refresh_7day_and_logs synchronously inside HTTP GET!
         if last_logs:
-            cls._trigger_background_logs_refresh(clean_id, force_refresh=True)
+            cls._trigger_background_logs_refresh(clean_id, force_refresh=False)
             start_idx = (page - 1) * limit
             return {
                 "success": True,
@@ -2268,8 +2296,8 @@ class AwsTelemetryService:
                 "source": "aws_api"
             }
 
-        # Strictly non-blocking baseline: Return empty immediately (<1ms) and refresh in background
-        cls._trigger_background_logs_refresh(clean_id, force_refresh=True)
+        # Cold cache: return empty immediately (<1ms) and compute in background
+        cls._trigger_background_logs_refresh(clean_id, force_refresh=False)
         return {
             "success": True,
             "logs": [],
@@ -2321,16 +2349,23 @@ class AwsTelemetryService:
             _TELEMETRY_DAEMON_STARTED = True
 
         def daemon_loop():
-            # Initial wait for server boot & initial pre-warming
-            time.sleep(8)
+            # Fast initial sweep so ALL discovered AWS devices populate within seconds
+            time.sleep(2)
             logger.info("Continuous AWS telemetry refresher background daemon started.")
+            first_pass = True
             while True:
                 try:
-                    time.sleep(20)  # Check every 20 seconds for fresh collar telemetry
-                    active_ids = [d for d in cls.get_known_device_ids() if cls.device_has_7day_data(d)]
-                    if active_ids:
-                        with concurrent.futures.ThreadPoolExecutor(max_workers=min(5, len(active_ids))) as executor:
-                            list(executor.map(lambda d: cls.refresh_single_device(d, force_refresh=True), active_ids))
+                    # Include ALL known discovered devices (don't skip ones awaiting their first fetch!)
+                    all_ids = cls.get_known_device_ids()
+                    if all_ids:
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(all_ids))) as executor:
+                            list(executor.map(
+                                lambda d: cls.refresh_single_device(d, force_refresh=(not first_pass)),
+                                all_ids
+                            ))
+                    first_pass = False
+                    # Refresh every 60s matching AWS 1-packet-per-minute upload cadence
+                    time.sleep(60)
                 except Exception as e:
                     logger.warning(f"Error in telemetry refresher daemon: {e}")
                     time.sleep(20)
@@ -2364,12 +2399,12 @@ class AwsTelemetryService:
 
         d_str = datetime.now(IST).strftime("%Y-%m-%d")
         today_s = _AWS_DAILY_SUMMARIES.get(dev_id, {}).get(d_str) or _AWS_DAILY_SUMMARIES.get(str(dev_id).replace("aws-", ""), {}).get(d_str)
-        if today_s and (today_s.get("monitored_hours", 0.0) or 0.0) > mon_hours:
-            mon_hours = today_s["monitored_hours"]
-            rum_hours = today_s.get("rum_hours", rum_hours)
-            lying_hours = today_s.get("lying_hours", lying_hours)
-            feed_hours = today_s.get("feed_hours", feed_hours)
-            move_hours = today_s.get("move_hours", move_hours)
+        if today_s is not None:
+            mon_hours = today_s.get("monitored_hours", 0.0) or 0.0
+            rum_hours = today_s.get("rum_hours", 0.0) or 0.0
+            lying_hours = today_s.get("lying_hours", 0.0) or 0.0
+            feed_hours = today_s.get("feed_hours", 0.0) or 0.0
+            move_hours = 0.0
 
         if today_s and (today_s.get("monitored_hours", 0.0) or 0.0) > 0:
             is_stale = (mon_hours == 0.0)

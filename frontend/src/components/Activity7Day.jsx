@@ -273,22 +273,40 @@ export default function Activity7Day({ data7Day, logs, cowId, theme, isLoading, 
     }
   };
 
-  // Compute Weekly Averages (4 validated classes, exact float precision)
-  const avg = data7Day.weeklyAverageHours || (() => {
-    if (!history || history.length === 0) return { REL: 0, RUS: 0, FEP: 0, RES: 0 };
-    const sums = history.reduce((acc, curr) => ({
-      REL: acc.REL + (curr.REL || 0),
-      RUS: acc.RUS + (curr.RUS || 0),
-      FEP: acc.FEP + (curr.FEP || 0),
-      RES: acc.RES + (curr.RES || 0)
-    }), { REL: 0, RUS: 0, FEP: 0, RES: 0 });
-    return {
-      REL: sums.REL / history.length,
-      RUS: sums.RUS / history.length,
-      FEP: sums.FEP / history.length,
-      RES: sums.RES / history.length
-    };
+  // Exact integer-minute formatter (prevents floating-point drift on 1-packet-per-minute data)
+  const formatExactMinutes = (totalMins) => {
+    const m = Math.max(0, Math.round(Number(totalMins) || 0));
+    const hrs = Math.floor(m / 60);
+    const rem = m % 60;
+    if (hrs === 0) return `${rem}m`;
+    if (rem === 0) return `${hrs}h`;
+    return `${hrs}h ${rem}m`;
+  };
+
+  // Compute Weekly Totals & Averages directly from exact integer minutes (1 packet = 1 min)
+  const weeklyTotalsMin = data7Day.weeklyTotalMinutes || (() => {
+    const mins = { RUS: 0, REL: 0, RES: 0, FEP: 0 };
+    history.forEach(d => {
+      mins.RUS += Math.round((d.RUS || 0) * 60);
+      mins.REL += Math.round((d.REL || 0) * 60);
+      mins.RES += Math.round((d.RES || 0) * 60);
+      mins.FEP += Math.round((d.FEP || 0) * 60);
+    });
+    mins.TOTAL = mins.RUS + mins.REL + mins.RES + mins.FEP;
+    return mins;
   })();
+
+  const avg = data7Day.weeklyAverageHours || {
+    REL: weeklyTotalsMin.REL / (7 * 60),
+    RUS: weeklyTotalsMin.RUS / (7 * 60),
+    FEP: weeklyTotalsMin.FEP / (7 * 60),
+    RES: weeklyTotalsMin.RES / (7 * 60),
+    TOTAL: weeklyTotalsMin.TOTAL / (7 * 60),
+  };
+
+  // Verify live log minutes against 7-day chart totals
+  const logsTotalMinutes = (logs || []).reduce((acc, l) => acc + (Number(l.durationMinutes) || 0), 0);
+  const minuteDiff = Math.abs(logsTotalMinutes - (weeklyTotalsMin.TOTAL || 0));
 
   // Filter Logs (now pre-grouped by backend)
   const activeLogs = logs || [];
@@ -382,30 +400,35 @@ export default function Activity7Day({ data7Day, logs, cowId, theme, isLoading, 
             <div className="meta-chip" style={{ fontSize: '0.72rem' }}>7-Day Daily Average (Total / 7)</div>
           </div>
           <div className="card-body">
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0.5rem 0.7rem', background: 'var(--bg-elevated)', borderRadius: 'var(--radius-xs)', border: '1px solid var(--border-subtle)' }}>
-                <span style={{ fontSize: '0.85rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '0.5rem', color: 'var(--text-primary)' }}>
-                  <i className="fa-solid fa-arrows-spin" style={{ color: '#06B6D4' }}></i> Ruminating (RUS):
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+              {[
+                { key: 'RUS', label: 'Ruminating (RUS)', icon: 'fa-arrows-spin', color: '#06B6D4', valColor: 'var(--accent-sky)' },
+                { key: 'REL', label: 'Lying Rest (REL)', icon: 'fa-bed', color: '#8B5CF6', valColor: 'var(--accent-purple)' },
+                { key: 'RES', label: 'Standing Rest (RES)', icon: 'fa-pause', color: '#64748B', valColor: 'var(--text-secondary)' },
+                { key: 'FEP', label: 'Feeding (FEP)', icon: 'fa-bowl-food', color: '#10B981', valColor: 'var(--accent-emerald)' },
+              ].map(({ key, label, icon, color, valColor }) => (
+                <div key={key} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0.5rem 0.7rem', background: 'var(--bg-elevated)', borderRadius: 'var(--radius-xs)', border: '1px solid var(--border-subtle)', gap: '0.5rem', flexWrap: 'wrap' }}>
+                  <span style={{ fontSize: '0.85rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '0.5rem', color: 'var(--text-primary)' }}>
+                    <i className={`fa-solid ${icon}`} style={{ color }}></i> {label}:
+                  </span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', fontFamily: 'var(--font-mono)', fontSize: '0.82rem' }}>
+                    <span style={{ color: 'var(--text-muted)', fontWeight: 600 }}>7d: {formatExactMinutes(weeklyTotalsMin[key])}</span>
+                    <strong style={{ fontSize: '0.9rem', color: valColor }}>{formatDetailedDuration(avg[key])}/day</strong>
+                  </div>
+                </div>
+              ))}
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0.55rem 0.7rem', background: 'rgba(16, 185, 129, 0.08)', borderRadius: 'var(--radius-xs)', border: '1px solid rgba(16, 185, 129, 0.35)', gap: '0.5rem', flexWrap: 'wrap' }}>
+                <span style={{ fontSize: '0.82rem', fontWeight: 800, display: 'flex', alignItems: 'center', gap: '0.45rem', color: 'var(--accent-emerald)' }}>
+                  <i className="fa-solid fa-clock-check"></i> Total Logged (1 pkt = 1 min):
                 </span>
-                <strong style={{ fontFamily: 'var(--font-mono)', fontSize: '0.9rem', color: 'var(--accent-sky)' }}>{formatDetailedDuration(avg.RUS)}/day</strong>
-              </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0.5rem 0.7rem', background: 'var(--bg-elevated)', borderRadius: 'var(--radius-xs)', border: '1px solid var(--border-subtle)' }}>
-                <span style={{ fontSize: '0.85rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '0.5rem', color: 'var(--text-primary)' }}>
-                  <i className="fa-solid fa-bed" style={{ color: '#8B5CF6' }}></i> Lying Rest (REL):
-                </span>
-                <strong style={{ fontFamily: 'var(--font-mono)', fontSize: '0.9rem', color: 'var(--accent-purple)' }}>{formatDetailedDuration(avg.REL)}/day</strong>
-              </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0.5rem 0.7rem', background: 'var(--bg-elevated)', borderRadius: 'var(--radius-xs)', border: '1px solid var(--border-subtle)' }}>
-                <span style={{ fontSize: '0.85rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '0.5rem', color: 'var(--text-primary)' }}>
-                  <i className="fa-solid fa-pause" style={{ color: '#64748B' }}></i> Standing Rest (RES):
-                </span>
-                <strong style={{ fontFamily: 'var(--font-mono)', fontSize: '0.9rem', color: 'var(--text-secondary)' }}>{formatDetailedDuration(avg.RES)}/day</strong>
-              </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0.5rem 0.7rem', background: 'var(--bg-elevated)', borderRadius: 'var(--radius-xs)', border: '1px solid var(--border-subtle)' }}>
-                <span style={{ fontSize: '0.85rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '0.5rem', color: 'var(--text-primary)' }}>
-                  <i className="fa-solid fa-bowl-food" style={{ color: '#10B981' }}></i> Feeding (FEP):
-                </span>
-                <strong style={{ fontFamily: 'var(--font-mono)', fontSize: '0.9rem', color: 'var(--accent-emerald)' }}>{formatDetailedDuration(avg.FEP)}/day</strong>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', fontFamily: 'var(--font-mono)', fontSize: '0.82rem' }}>
+                  <strong style={{ color: 'var(--accent-emerald)' }}>{formatExactMinutes(weeklyTotalsMin.TOTAL)}</strong>
+                  {(logs && logs.length > 0) && (
+                    <span style={{ fontSize: '0.72rem', fontWeight: 700, color: minuteDiff === 0 ? '#10B981' : '#F59E0B' }}>
+                      {minuteDiff === 0 ? 'Logs Synced (0m diff)' : `Logs: ${formatExactMinutes(logsTotalMinutes)}`}
+                    </span>
+                  )}
+                </div>
               </div>
             </div>
           </div>

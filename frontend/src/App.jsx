@@ -207,7 +207,7 @@ export default function App() {
       try {
         const [res7, resLogs] = await Promise.all([
           fetchWithTimeout(`${API_BASE}/api/cow/${currentCowId}/7day`, {}, 45000),
-          fetchWithTimeout(`${API_BASE}/api/cow/${currentCowId}/activity-log?limit=250`, {}, 45000)
+          fetchWithTimeout(`${API_BASE}/api/cow/${currentCowId}/activity-log?limit=2000`, {}, 45000)
         ]);
         const [data7, dataLogs] = await Promise.all([res7.json(), resLogs.json()]);
         if (isSubscribed && data7.success) setData7Day(data7);
