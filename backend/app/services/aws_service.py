@@ -1991,20 +1991,27 @@ class AwsTelemetryService:
                 current_group["confidenceSum"] += conf
             else:
                 if current_group:
-                    # Strictly chain consecutive sessions: prev.endTime == next.startTime
-                    if not is_gap and not is_day_change:
-                        current_group["endTime"] = ts.isoformat()
-                        current_group["_chained"] = True
-                    else:
-                        current_group["endTime"] = (current_group["_last_ts"] + timedelta(seconds=60)).isoformat()
-                        current_group["_chained"] = False
+                    # Strictly use REAL AWS upload timestamps (never +60s into the future!):
+                    # Each packet uploaded at ts covers the 1-minute window ending at ts.
+                    # So prev.endTime == prev_last_ts (exact AWS timestamp), and if next_group
+                    # is contiguous (gap <= 90s, same day), next_group.startTime == prev.endTime!
+                    current_group["endTime"] = current_group["_last_ts"].isoformat()
                     grouped_logs.append(current_group)
 
                 act_info = ACTIVITY_MAP.get(act_code, ACTIVITY_MAP["RES"])
+                if last_ts and not is_gap and not is_day_change:
+                    # Chained exactly to previous session's endTime (0s gap, real AWS timestamp)
+                    seg_start = last_ts
+                else:
+                    # Start of a new contiguous block: 1 minute before first packet upload,
+                    # clamped to 00:00:00 of the same IST day so date filtering never spills over.
+                    day_midnight = ts.replace(hour=0, minute=0, second=0, microsecond=0)
+                    seg_start = max(day_midnight, ts - timedelta(seconds=60))
+
                 current_group = {
                     "logId": f"aws-{clean_id}-{int(ts.timestamp())}-{idx+1}",
-                    "startTime": ts.isoformat(),
-                    "endTime": (ts + timedelta(seconds=60)).isoformat(),
+                    "startTime": seg_start.isoformat(),
+                    "endTime": ts.isoformat(),
                     "_last_ts": ts,
                     "_chained": False,
                     "packetCount": 1,
@@ -2019,7 +2026,8 @@ class AwsTelemetryService:
             last_ts = ts
 
         if current_group:
-            current_group["endTime"] = (current_group["_last_ts"] + timedelta(seconds=60)).isoformat()
+            # Final row ends at the EXACT last AWS upload timestamp (matches LAST PACKET!)
+            current_group["endTime"] = current_group["_last_ts"].isoformat()
             grouped_logs.append(current_group)
 
         for g in grouped_logs:
