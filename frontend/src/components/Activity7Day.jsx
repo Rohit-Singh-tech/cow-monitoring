@@ -411,10 +411,7 @@ export default function Activity7Day({ data7Day, logs, cowId, theme, isLoading, 
                   <span style={{ fontSize: '0.85rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '0.5rem', color: 'var(--text-primary)' }}>
                     <i className={`fa-solid ${icon}`} style={{ color }}></i> {label}:
                   </span>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', fontFamily: 'var(--font-mono)', fontSize: '0.82rem' }}>
-                    <span style={{ color: 'var(--text-muted)', fontWeight: 600 }}>7d: {formatExactMinutes(weeklyTotalsMin[key])}</span>
-                    <strong style={{ fontSize: '0.9rem', color: valColor }}>{formatDetailedDuration(avg[key])}/day</strong>
-                  </div>
+                  <strong style={{ fontFamily: 'var(--font-mono)', fontSize: '0.9rem', color: valColor }}>{formatDetailedDuration(avg[key])}/day</strong>
                 </div>
               ))}
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '0.55rem 0.7rem', background: 'rgba(16, 185, 129, 0.08)', borderRadius: 'var(--radius-xs)', border: '1px solid rgba(16, 185, 129, 0.35)', gap: '0.5rem', flexWrap: 'wrap' }}>

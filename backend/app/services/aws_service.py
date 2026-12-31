@@ -876,11 +876,27 @@ class AwsTelemetryService:
         return False
 
     @classmethod
+    def _prune_inactive_device(cls, clean_id: str):
+        """Removes a device with 0 packets across the entire last 7-day window from active caches."""
+        cid = str(clean_id).strip().lower().replace("aws-", "").replace("aws ", "").replace("aws#", "").strip()
+        _DISCOVERED_AWS_DEVICES.discard(cid)
+        _DISCOVERED_AWS_DEVICES.discard(f"aws-{cid}")
+        for store in (_LAST_VALID_DASHBOARD, _LAST_VALID_7DAY, _LAST_VALID_LOGS):
+            store.pop(cid, None)
+            store.pop(f"aws-{cid}", None)
+        if _HERD_ITEMS_CACHE.get("data"):
+            _HERD_ITEMS_CACHE["data"] = [
+                it for it in _HERD_ITEMS_CACHE["data"]
+                if str(it.get("device_id", "")).strip() != cid
+            ]
+        logger.info(f"Auto-pruned inactive AWS device ID {cid} (no packets in last 7 days).")
+
+    @classmethod
     def discover_devices(cls, max_device_id: int = None, force: bool = False) -> List[str]:
         """
-        Scans candidate AWS device IDs across range(1, max_device_id + 1) in parallel.
-        Discovers any new active collar devices transmitting to AWS.
-        Registers newly found devices, saves snapshot, and invalidates herd cache.
+        Scans candidate AWS device IDs across range(1, max_device_id + 1) gently in parallel.
+        Auto-discovers any newly added collar devices transmitting to AWS (today/yesterday),
+        and automatically prunes devices with zero packets received in the last 7 days.
         """
         global _LAST_DISCOVERY_TIME, _DISCOVERY_IN_PROGRESS
         now_ts = time.time()
@@ -900,6 +916,7 @@ class AwsTelemetryService:
 
             candidates = [str(i) for i in range(1, scan_limit + 1)]
             newly_found = []
+            seen_active_recent = set()
 
             def probe_candidate(dev_str: str):
                 for target_date in [today_str, yesterday_str]:
@@ -911,20 +928,41 @@ class AwsTelemetryService:
                         pass
                 return dev_str, 0
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
-                results = executor.map(probe_candidate, candidates)
-                for dev_str, pkt_count in results:
+            # Gentle concurrency (max_workers=6) so discovery never starves HTTP/login on Render
+            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as executor:
+                for dev_str, pkt_count in executor.map(probe_candidate, candidates):
                     if pkt_count > 0:
+                        seen_active_recent.add(dev_str)
                         if dev_str not in _DISCOVERED_AWS_DEVICES:
                             _DISCOVERED_AWS_DEVICES.add(dev_str)
                             newly_found.append(dev_str)
                             logger.info(f"Auto-discovered new active AWS device ID {dev_str} ({pkt_count} packets).")
 
+            # Auto-prune any previously discovered device that has 0 packets in the entire last 7 days
+            pruned = []
+            for dev_str in list(_DISCOVERED_AWS_DEVICES):
+                if dev_str in seen_active_recent:
+                    continue
+                if not cls.device_has_7day_data(dev_str):
+                    # Confirm across the remaining days of the 7-day window before pruning
+                    has_older = False
+                    for days_ago in range(2, 7):
+                        d_fmt = (now_ist - timedelta(days=days_ago)).strftime("%d-%m-%Y")
+                        try:
+                            if cls.fetch_aws_raw(dev_str, start_date=d_fmt, end_date=d_fmt):
+                                has_older = True
+                                break
+                        except Exception:
+                            pass
+                    if not has_older:
+                        cls._prune_inactive_device(dev_str)
+                        pruned.append(dev_str)
+
             _LAST_DISCOVERY_TIME = time.time()
-            if newly_found:
+            if newly_found or pruned:
                 _save_snapshot()
                 cls.clear_cache()
-                logger.info(f"AWS auto-discovery completed. Added {len(newly_found)} new devices: {newly_found}")
+                logger.info(f"AWS auto-discovery done. Added={newly_found}, Pruned(>7d inactive)={pruned}")
             return newly_found
         except Exception as e:
             logger.error(f"Error during AWS auto-discovery scan: {e}")
@@ -2373,7 +2411,7 @@ class AwsTelemetryService:
                                 items = [
                                     cls._build_device_overview(_LAST_VALID_DASHBOARD[str(d).strip()])
                                     for d in all_ids
-                                    if str(d).strip() in _LAST_VALID_DASHBOARD
+                                    if str(d).strip() in _LAST_VALID_DASHBOARD and cls.device_has_7day_data(str(d).strip())
                                 ]
                                 if items:
                                     items.sort(key=lambda x: _device_sort_key(x["device_id"]))
@@ -2384,13 +2422,22 @@ class AwsTelemetryService:
                                 logger.warning(f"Wave 1 error for dev {dev_id}: {e}")
 
                         # Wave 2: finalize 7-day summaries & exact transition logs cleanly per device
-                        for dev_id in all_ids:
+                        # and auto-prune any device with 0 packets across the entire 7-day window
+                        pruned_any = False
+                        for dev_id in list(all_ids):
                             try:
                                 clean_id = str(dev_id).strip().lower().replace("aws-", "").replace("aws ", "").replace("aws#", "").strip()
-                                cls._refresh_7day_and_logs(clean_id, force_refresh=False)
+                                r7 = cls._refresh_7day_and_logs(clean_id, force_refresh=False)
+                                total_7d_pkts = r7.get("weeklyTotalMinutes", {}).get("TOTAL", 0) if isinstance(r7, dict) else 0
+                                if total_7d_pkts == 0 and not cls.device_has_7day_data(clean_id):
+                                    cls._prune_inactive_device(clean_id)
+                                    pruned_any = True
                                 time.sleep(0.2)  # Yield GIL!
                             except Exception as e:
                                 logger.warning(f"Wave 2 error for dev {dev_id}: {e}")
+                        if pruned_any:
+                            _save_snapshot()
+                            cls.clear_cache()
 
                     first_pass = False
                     # Refresh every 60s matching AWS 1-packet-per-minute upload cadence
