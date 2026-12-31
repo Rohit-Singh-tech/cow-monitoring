@@ -29,55 +29,61 @@ _DB_ACT_LOGS_CACHE = {}  # {cache_key: {"expires_at": float, "data": dict}}
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Pre-load ML models at startup into RAM singleton
+    # Pre-load ML models into RAM singleton, then yield IMMEDIATELY so Uvicorn binds the port in <2s!
     logger.info("Initializing Cow Logger FastAPI backend...")
-    try:
-        Base.metadata.create_all(bind=engine)
-        # Ensure additive columns exist on pre-existing tables
-        try:
-            with engine.begin() as conn:
-                conn.execute(text("ALTER TABLE daily_cow_summaries ADD COLUMN IF NOT EXISTS is_finalized BOOLEAN DEFAULT FALSE"))
-        except Exception as col_err:
-            logger.warning(f"Schema migration check warning: {col_err}")
-        logger.info("Database tables verified.")
-        from app.database import SessionLocal
-        from app.models.ui_parameter import ActivityConfig
-        db = SessionLocal()
-        try:
-            if db.query(ActivityConfig).count() == 0:
-                default_activities = [
-                    ActivityConfig(code="RUS", name="Ruminating", color="#06b6d4", icon="fa-arrows-spin", category="Digestion"),
-                    ActivityConfig(code="FEP", name="Feeding", color="#10b981", icon="fa-bowl-food", category="Nutrition"),
-                    ActivityConfig(code="REL", name="Lying Rest", color="#8b5cf6", icon="fa-bed", category="Rest"),
-                    ActivityConfig(code="RES", name="Standing Rest", color="#64748b", icon="fa-pause", category="Rest"),
-                ]
-                db.add_all(default_activities)
-                db.commit()
-                logger.info("Seeded default ActivityConfig values.")
-        finally:
-            db.close()
-    except Exception as e:
-        logger.warning(f"Database table initialization warning: {e}")
-        
     ml_mgr = get_ml_manager()
     logger.info(f"ML Manager loaded status: {ml_mgr.is_loaded}")
-    
+
+    def _init_db_background():
+        try:
+            Base.metadata.create_all(bind=engine)
+            try:
+                with engine.begin() as conn:
+                    conn.execute(text("SET LOCAL lock_timeout = '3000'"))
+                    has_col = conn.execute(text(
+                        "SELECT 1 FROM information_schema.columns "
+                        "WHERE table_name = 'daily_cow_summaries' AND column_name = 'is_finalized'"
+                    )).fetchone()
+                    if not has_col:
+                        conn.execute(text("ALTER TABLE daily_cow_summaries ADD COLUMN IF NOT EXISTS is_finalized BOOLEAN DEFAULT FALSE"))
+            except Exception as col_err:
+                logger.warning(f"Schema migration check warning: {col_err}")
+            logger.info("Database tables verified.")
+            from app.database import SessionLocal
+            from app.models.ui_parameter import ActivityConfig
+            db = SessionLocal()
+            try:
+                if db.query(ActivityConfig).count() == 0:
+                    default_activities = [
+                        ActivityConfig(code="RUS", name="Ruminating", color="#06b6d4", icon="fa-arrows-spin", category="Digestion"),
+                        ActivityConfig(code="FEP", name="Feeding", color="#10b981", icon="fa-bowl-food", category="Nutrition"),
+                        ActivityConfig(code="REL", name="Lying Rest", color="#8b5cf6", icon="fa-bed", category="Rest"),
+                        ActivityConfig(code="RES", name="Standing Rest", color="#64748b", icon="fa-pause", category="Rest"),
+                    ]
+                    db.add_all(default_activities)
+                    db.commit()
+                    logger.info("Seeded default ActivityConfig values.")
+            finally:
+                db.close()
+        except Exception as e:
+            logger.warning(f"Database table initialization warning: {e}")
+
     # Start background ML inference worker
     worker_task = asyncio.create_task(run_inference_loop())
     logger.info("Background ML inference worker started.")
 
-    # Pre-warm all backend caches so initial UI requests are instantaneous (<50ms)
+    # Pre-warm all backend caches AFTER port is open (never blocks Render port scan!)
     async def prewarm_caches():
         await asyncio.sleep(0.5)
         try:
             from app.services.aws_service import AwsTelemetryService
             from app.api.endpoints.admin_api import get_tags
-            from app.api.endpoints.config import get_activities
             from app.database import SessionLocal
-            
+
             loop = asyncio.get_event_loop()
-            
+
             def run_warm():
+                _init_db_background()
                 # 1. Warm DB tags and herd overview dynamically
                 try:
                     with SessionLocal() as db:

@@ -487,8 +487,8 @@ def _get_device_lock(dev_id: str) -> threading.Lock:
             _IN_FLIGHT_DEVICE_LOCKS[dev_key] = threading.Lock()
         return _IN_FLIGHT_DEVICE_LOCKS[dev_key]
 
-# Load persistent snapshot immediately on module load
-_load_snapshot()
+# Load persistent snapshot asynchronously so module import NEVER blocks Uvicorn port binding
+threading.Thread(target=_load_snapshot, daemon=True, name="AwsSnapshotLoader").start()
 _DISCOVERED_AWS_DEVICES.update(str(x).strip() for x in settings.AWS_ENABLED_DEVICE_IDS)
 
 # Discovery state controls
